@@ -111,7 +111,18 @@ mod tests {
         let err = AppError::platform_failed("registry key missing");
         assert_eq!(err.to_string(), "Platform failed: registry key missing");
 
+        assert_eq!(
+            AppError::unsupported_platform().to_string(),
+            "Platform failed: Operation not supported on this platform"
+        );
+
         let io_err = AppError::io_failed("file not found");
+        assert_eq!(io_err.to_string(), "I/O failed: file not found");
+
+        let io_err = AppError::from(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "file not found",
+        ));
         assert_eq!(io_err.to_string(), "I/O failed: file not found");
     }
 
@@ -122,10 +133,19 @@ mod tests {
         let err3 = AppError::match_failed("timeout");
         let io_err1 = AppError::io_failed("disk unavailable");
         let io_err2 = AppError::io_failed("disk unavailable");
+        let io_not_found = AppError::from(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "missing",
+        ));
+        let io_perm = AppError::from(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "missing",
+        ));
 
         assert_eq!(err1, err2);
         assert_ne!(err1, err3);
         assert_eq!(io_err1, io_err2);
+        assert_ne!(io_not_found, io_perm);
     }
 
     #[test]
