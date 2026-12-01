@@ -297,16 +297,35 @@ mod tests {
         assert!(high > low);
         assert_eq!(low.value(), 10);
         assert_eq!(Score::ZERO.value(), 0);
+        assert!(Score::MAX > Score::ZERO);
     }
 
     #[test]
     fn test_app_entry_builder() {
-        let app = AppEntry::new("Visual Studio Code", "/usr/bin/code", AppSource::Path)
+        assert_eq!(normalize_name("Node.js (x64)"), "nodejs x64");
+        assert_eq!(normalize_name("Café"), "café");
+
+        let custom_id = Uuid::new_v4();
+        let app = AppEntry::new("Node.js", "C:\\node.exe", AppSource::Path)
+            .with_id(custom_id)
+            .with_arguments("--version")
+            .with_icon("C:\\node.ico")
+            .with_shortcut("C:\\node.lnk")
+            .with_admin_required(true)
             .with_description("Code editing redefined")
             .with_keywords(["editor", "development"]);
 
-        assert_eq!(app.name, "Visual Studio Code");
-        assert_eq!(app.normalized_name, "visual studio code");
+        assert_eq!(app.id, custom_id);
+        assert_eq!(app.name, "Node.js");
+        assert_eq!(app.normalized_name, "nodejs");
+        assert_eq!(app.arguments.as_deref(), Some("--version"));
+        assert_eq!(app.icon_path.as_deref(), Some(Path::new("C:\\node.ico")));
+        assert_eq!(
+            app.shortcut_path.as_deref(),
+            Some(Path::new("C:\\node.lnk"))
+        );
+        assert!(app.requires_admin);
+        assert_eq!(app.exec_path(), Path::new("C:\\node.exe"));
         assert_eq!(app.source, AppSource::Path);
         assert_eq!(app.description.as_deref(), Some("Code editing redefined"));
         assert_eq!(app.keywords, vec!["editor", "development"]);
@@ -324,10 +343,15 @@ mod tests {
     fn test_command_entry_builder() {
         let cmd = CommandEntry::new("lock", "Lock Screen", "rundll32.exe")
             .with_args(["user32.dll,LockWorkStation"])
-            .with_description("Locks the workstation");
+            .with_description("Locks the workstation")
+            .with_keywords(["security"]);
 
         assert_eq!(cmd.id, "lock");
+        assert_eq!(cmd.title, "Lock Screen");
+        assert_eq!(cmd.command, "rundll32.exe");
         assert_eq!(cmd.args, vec!["user32.dll,LockWorkStation"]);
+        assert_eq!(cmd.description.as_deref(), Some("Locks the workstation"));
+        assert_eq!(cmd.keywords, vec!["security"]);
     }
 
     #[test]
@@ -338,13 +362,12 @@ mod tests {
         assert_eq!(result.title, "Terminal");
         assert_eq!(result.score, Score::new(85));
         assert_eq!(result.match_indices, vec![0, 1, 2]);
-    }
 
-    #[test]
-    fn test_traits_derivation() {
-        let score = Score::new(42);
-        let score_clone = score;
-        assert_eq!(score, score_clone);
-        assert_eq!(format!("{score:?}"), "Score(42)");
+        let command = CommandEntry::new("lock", "Lock Screen", "rundll32.exe");
+        let command_result = SearchResult::from_command(command, Score::new(50));
+        assert_eq!(command_result.id, "lock");
+        assert_eq!(command_result.title, "Lock Screen");
+        assert_eq!(command_result.score, Score::new(50));
+        assert!(matches!(command_result.item, SearchItem::Command(_)));
     }
 }
