@@ -420,6 +420,11 @@ mod tests {
         assert!(is_word_boundary(&chars_delim, 10)); // 'p' after '_'
         assert!(is_word_boundary(&chars_delim, 17)); // 'a' after '.'
         assert!(is_word_boundary(&chars_delim, 21)); // 'b' after '/'
+
+        let chars_extra: Vec<char> = "C:\\Program Files\\app".chars().collect();
+        assert!(is_word_boundary(&chars_extra, 3)); // 'P' after '\\'
+        assert!(is_word_boundary(&chars_extra, 11)); // 'F' after whitespace
+        assert!(is_word_boundary(&chars_extra, 17)); // 'a' after '\\'
     }
 
     #[test]
@@ -459,11 +464,9 @@ mod tests {
         let token = CancellationToken::new();
         token.cancel();
 
-        assert!(
-            matcher
-                .search_with_cancellation("calc", &entries, &token)
-                .is_none()
-        );
+        assert!(matcher
+            .search_with_cancellation("calc", &entries, &token)
+            .is_none());
     }
 
     #[test]
@@ -492,12 +495,16 @@ mod tests {
 
     #[test]
     fn test_parallel_search_matches_sequential_output() {
-        let entries = vec![
-            make_app("Google Chrome"),
-            make_app("Chromium"),
-            make_app("Notepad"),
-            make_app("Firefox"),
-        ];
+        let entries: Vec<_> = (0..128)
+            .map(|index| {
+                let name = if index % 2 == 0 {
+                    format!("Candidate {index} Chrome")
+                } else {
+                    format!("Candidate {index} Notepad")
+                };
+                make_app(&name)
+            })
+            .collect();
         let matcher = FuzzyMatcher::new();
         let seq_results = matcher.search("chr", &entries);
         let par_results = parallel_search(&entries, "chr", 2);
@@ -508,10 +515,12 @@ mod tests {
         for (s, p) in seq_results.iter().zip(par_results.iter()) {
             assert_eq!(s.entry.name, p.entry.name);
             assert_eq!(s.score, p.score);
+            assert_eq!(s.match_positions, p.match_positions);
         }
         for (s, p) in seq_results.iter().zip(repeated_results.iter()) {
             assert_eq!(s.entry.name, p.entry.name);
             assert_eq!(s.score, p.score);
+            assert_eq!(s.match_positions, p.match_positions);
         }
     }
 }
