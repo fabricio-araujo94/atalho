@@ -161,12 +161,26 @@ mod tests {
         const { assert!(HotkeyModifiers::ALT.alt) };
         const { assert!(!HotkeyModifiers::ALT.ctrl) };
         assert_eq!(HotkeyModifiers::NONE, HotkeyModifiers::default());
-    }
-
-    #[test]
-    fn test_key_code_variants() {
-        assert_eq!(KeyCode::Space, KeyCode::Space);
-        assert_ne!(KeyCode::Space, KeyCode::Return);
-        assert_eq!(KeyCode::Char('A'), KeyCode::Char('A'));
+        assert_eq!(
+            HotkeyModifiers::CTRL,
+            HotkeyModifiers {
+                ctrl: true,
+                ..HotkeyModifiers::NONE
+            }
+        );
+        assert_eq!(
+            HotkeyModifiers::SHIFT,
+            HotkeyModifiers {
+                shift: true,
+                ..HotkeyModifiers::NONE
+            }
+        );
+        assert_eq!(
+            HotkeyModifiers::WIN,
+            HotkeyModifiers {
+                win: true,
+                ..HotkeyModifiers::NONE
+            }
+        );
     }
 }
