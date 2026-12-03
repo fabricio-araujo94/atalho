@@ -80,6 +80,46 @@ mod tests {
     use atalho_core::AppSource;
     use std::path::PathBuf;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TestTempDir(PathBuf);
+
+    impl TestTempDir {
+        async fn create() -> Self {
+            static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+
+            for _ in 0..100 {
+                let path = std::env::temp_dir().join(format!(
+                    "atalho_test_path_indexer_{}_{}",
+                    std::process::id(),
+                    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+                ));
+                match tokio::fs::create_dir(&path).await {
+                    Ok(()) => return Self(path),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(error) => {
+                        panic!(
+                            "failed to create test directory {}: {error}",
+                            path.display()
+                        );
+                    }
+                }
+            }
+
+            panic!("failed to create a unique test directory");
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            if let Err(error) = std::fs::remove_dir_all(&self.0) {
+                eprintln!(
+                    "failed to remove test directory {}: {error}",
+                    self.0.display()
+                );
+            }
+        }
+    }
 
     struct MockIndexer {
         apps: Vec<AppEntry>,
@@ -125,26 +165,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_default_indexer_returns_preloaded_apps() {
+        let app = AppEntry::new("Calculator", "C:\\Windows\\calc.exe", AppSource::Path);
+        let indexer = DefaultIndexer::with_entries(vec![app.clone()], Vec::new());
+
+        let results = indexer.scan().await.expect("preloaded scan should succeed");
+
+        assert_eq!(results, vec![app]);
+    }
+
+    #[tokio::test]
+    async fn test_default_indexer_cancelled_scan_returns_none() {
+        let app = AppEntry::new("Calculator", "C:\\Windows\\calc.exe", AppSource::Path);
+        let indexer = DefaultIndexer::with_entries(vec![app], Vec::new());
+        let token = CancellationToken::new();
+        token.cancel();
+
+        assert!(
+            indexer
+                .scan_with_cancellation(token)
+                .await
+                .expect("cancelled scan should not fail")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
     async fn test_path_indexer_scans_executables() {
-        let temp_dir = std::env::temp_dir().join("atalho_test_path_indexer");
-        let _ = tokio::fs::create_dir_all(&temp_dir).await;
+        let temp_dir = TestTempDir::create().await;
+        for (file_name, contents) in [
+            ("test_app.exe", b"binary".as_slice()),
+            ("run_script.bat", b"@echo off"),
+            ("run_command.cmd", b"@echo off"),
+            ("tool.msc", b"console"),
+            ("readme.txt", b"notes"),
+        ] {
+            tokio::fs::write(temp_dir.0.join(file_name), contents)
+                .await
+                .unwrap_or_else(|error| {
+                    panic!("failed to create test file {file_name}: {error}");
+                });
+        }
 
-        let exe_file = temp_dir.join("test_app.exe");
-        let bat_file = temp_dir.join("run_script.bat");
-        let txt_file = temp_dir.join("readme.txt");
+        let indexer = PathIndexer::with_paths(vec![temp_dir.0.clone()]);
+        let results = indexer
+            .scan()
+            .await
+            .expect("path indexer scan should succeed");
 
-        let _ = tokio::fs::write(&exe_file, b"binary").await;
-        let _ = tokio::fs::write(&bat_file, b"@echo off").await;
-        let _ = tokio::fs::write(&txt_file, b"notes").await;
-
-        let indexer = PathIndexer::with_paths(vec![temp_dir.clone()]);
-        let results = indexer.scan().await.unwrap_or_default();
-
-        let names: Vec<String> = results.into_iter().map(|a| a.name).collect();
+        let names: Vec<String> = results.into_iter().map(|app| app.name).collect();
+        assert_eq!(names.len(), 4);
         assert!(names.contains(&"test_app".to_string()));
         assert!(names.contains(&"run_script".to_string()));
+        assert!(names.contains(&"run_command".to_string()));
+        assert!(names.contains(&"tool".to_string()));
         assert!(!names.contains(&"readme".to_string()));
-
-        let _ = tokio::fs::remove_dir_all(&temp_dir).await;
     }
 }
