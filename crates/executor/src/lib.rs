@@ -336,13 +336,133 @@ mod windows_process {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use atalho_core::{AppSource, History};
+    use std::collections::HashMap;
+    use std::time::Duration;
+    use tokio::sync::mpsc;
+    use uuid::Uuid;
 
-    #[test]
-    fn test_system_executor_constructors() {
+    struct RecordingHistory(mpsc::UnboundedSender<Uuid>);
+
+    #[async_trait::async_trait]
+    impl History for RecordingHistory {
+        async fn record(&self, entry_id: Uuid) -> Result<()> {
+            self.0
+                .send(entry_id)
+                .map_err(|error| AppError::io_failed(error.to_string()))
+        }
+
+        async fn recent(&self, _limit: usize) -> Result<Vec<Uuid>> {
+            Ok(Vec::new())
+        }
+
+        async fn frequency(&self) -> Result<HashMap<Uuid, u32>> {
+            Ok(HashMap::new())
+        }
+    }
+
+    fn missing_path(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "atalho_executor_test_{}_{}.exe",
+            std::process::id(),
+            name
+        ))
+    }
+
+    #[cfg(any(unix, windows))]
+    fn successful_app() -> AppEntry {
+        #[cfg(unix)]
+        let executable = "/bin/sh";
+        #[cfg(windows)]
+        let executable = "cmd.exe";
+
+        #[cfg(unix)]
+        let arguments = "-c true";
+        #[cfg(windows)]
+        let arguments = "/C exit 0";
+
+        AppEntry::new("Test process", executable, AppSource::Path).with_arguments(arguments)
+    }
+
+    #[tokio::test]
+    async fn launch_nonexistent_binary_returns_execution_failed() {
         let executor = SystemExecutor::new();
-        assert_eq!(
-            executor.platform.platform_kind(),
-            PlatformManager::new().platform_kind()
+        let app = AppEntry::new(
+            "Missing",
+            missing_path("missing_application"),
+            AppSource::Path,
         );
+
+        let error = executor
+            .launch(&app)
+            .await
+            .expect_err("missing application must fail to launch");
+
+        assert!(matches!(error, AppError::ExecutionFailed(_)));
+    }
+
+    #[tokio::test]
+    async fn execute_nonexistent_command_returns_execution_failed() {
+        let executor = SystemExecutor::new();
+        let command = CommandEntry::new(
+            "missing",
+            "Missing command",
+            missing_path("missing_command")
+                .to_string_lossy()
+                .into_owned(),
+        );
+
+        let error = executor
+            .execute_command(&command)
+            .await
+            .expect_err("missing command must fail to execute");
+
+        assert!(matches!(error, AppError::ExecutionFailed(_)));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn successful_launch_records_application_id_in_history() {
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let history = Arc::new(RecordingHistory(sender));
+        let executor = SystemExecutor::new().with_history(history);
+        let app = successful_app();
+
+        executor
+            .launch(&app)
+            .await
+            .expect("test process should launch successfully");
+
+        let recorded_id = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .expect("history recording should complete")
+            .expect("history recorder should send the application ID");
+        assert_eq!(recorded_id, app.id);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_executor_launches_applications_and_commands() {
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let history = Arc::new(RecordingHistory(sender));
+        let executor = WindowsExecutor::new(Some(history));
+        let app = successful_app();
+        let command =
+            CommandEntry::new("test", "Test command", "cmd.exe").with_args(["/C", "exit", "0"]);
+
+        executor
+            .launch(&app)
+            .await
+            .expect("Windows executor should launch the test application");
+        let recorded_id = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .expect("Windows executor history recording should complete")
+            .expect("history recorder should send the application ID");
+        assert_eq!(recorded_id, app.id);
+
+        executor
+            .execute_command(&command)
+            .await
+            .expect("Windows executor should execute the test command");
     }
 }
