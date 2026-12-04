@@ -248,15 +248,85 @@ mod windows_icon {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TEST_CACHE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    fn test_path(label: &str) -> PathBuf {
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+
+        std::env::temp_dir().join(format!(
+            "atalho_icon_test_{}_{}_{}",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            label
+        ))
+    }
 
     #[tokio::test]
     async fn missing_icon_uses_generic_fallback() {
-        let image = icon_for(Path::new("nonexistent-application-icon.exe"))
+        let _guard = TEST_CACHE_LOCK.lock().await;
+        let image = icon_for(&test_path("generic_fallback"))
             .await
             .expect("icon lookup should return a fallback");
 
-        assert_eq!(image.width, 16);
-        assert_eq!(image.height, 16);
-        assert_eq!(image.rgba.len(), 16 * 16 * 4);
+        assert_eq!(image, Image::generic());
+    }
+
+    #[tokio::test]
+    async fn icon_for_returns_cached_image() {
+        let _guard = TEST_CACHE_LOCK.lock().await;
+        let path = test_path("cache_hit");
+        let key = CacheKey {
+            path: path.clone(),
+            modified: None,
+        };
+        let expected = Image {
+            width: 1,
+            height: 1,
+            rgba: vec![1, 2, 3, 4],
+        };
+        insert_cache(key, expected.clone());
+
+        let actual = icon_for(&path)
+            .await
+            .expect("cached icon lookup should succeed");
+
+        assert_eq!(actual, expected);
+    }
+
+    #[tokio::test]
+    async fn icon_cache_evicts_least_recently_used_entry_over_capacity() {
+        let _guard = TEST_CACHE_LOCK.lock().await;
+        let keys: Vec<_> = (0..=ICON_CACHE_CAPACITY)
+            .map(|index| CacheKey {
+                path: test_path(&format!("lru_{index}")),
+                modified: None,
+            })
+            .collect();
+
+        for key in &keys[..ICON_CACHE_CAPACITY] {
+            insert_cache(key.clone(), Image::generic());
+        }
+        touch_lru(&keys[0]);
+        insert_cache(keys[ICON_CACHE_CAPACITY].clone(), Image::generic());
+
+        assert!(cache().images.contains_key(&keys[0]));
+        assert!(!cache().images.contains_key(&keys[1]));
+        assert!(cache().images.contains_key(&keys[ICON_CACHE_CAPACITY]));
+        assert_eq!(
+            cache()
+                .lru
+                .lock()
+                .expect("locking LRU should succeed")
+                .len(),
+            ICON_CACHE_CAPACITY
+        );
+
+        let mut lru = cache().lru.lock().expect("locking LRU should succeed");
+        for key in &keys {
+            cache().images.remove(key);
+        }
+        lru.retain(|key| !keys.contains(key));
     }
 }
