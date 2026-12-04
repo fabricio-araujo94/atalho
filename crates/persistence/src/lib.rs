@@ -128,31 +128,9 @@ impl Persistence for InMemoryPersistence {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::future::Future;
-    use std::pin::pin;
-    use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
-    fn block_on<F: Future>(future: F) -> F::Output {
-        fn noop_raw_waker() -> RawWaker {
-            fn no_op(_: *const ()) {}
-            fn clone_waker(_: *const ()) -> RawWaker {
-                noop_raw_waker()
-            }
-            let vtable = &RawWakerVTable::new(clone_waker, no_op, no_op, no_op);
-            RawWaker::new(std::ptr::null(), vtable)
-        }
-
-        let waker = unsafe { Waker::from_raw(noop_raw_waker()) };
-        let mut cx = Context::from_waker(&waker);
-        let mut pinned = pin!(future);
-        match pinned.as_mut().poll(&mut cx) {
-            Poll::Ready(output) => output,
-            Poll::Pending => panic!("Future remained pending"),
-        }
-    }
-
-    #[test]
-    fn test_save_and_load_apps() {
+    #[tokio::test]
+    async fn test_save_and_load_apps() {
         let persistence = InMemoryPersistence::new();
         let apps = vec![AppEntry::new(
             "Editor",
@@ -160,14 +138,87 @@ mod tests {
             atalho_core::AppSource::Path,
         )];
 
-        assert!(block_on(persistence.save_apps(&apps)).is_ok());
-        let loaded = block_on(persistence.load_apps()).unwrap_or_default();
+        persistence
+            .save_apps(&apps)
+            .await
+            .expect("saving apps should succeed");
+        let loaded = persistence
+            .load_apps()
+            .await
+            .expect("loading apps should succeed");
         assert_eq!(loaded, apps);
+        assert!(
+            persistence
+                .apps_last_updated()
+                .await
+                .expect("reading app update timestamp should succeed")
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_history_and_record_launch() {
+        let persistence = InMemoryPersistence::new();
+        persistence
+            .record_launch("editor")
+            .await
+            .expect("recording launch should succeed");
+        assert_eq!(
+            persistence
+                .launch_history
+                .read()
+                .expect("reading launch history should succeed")
+                .as_slice(),
+            ["editor"]
+        );
+
+        let first = uuid::Uuid::new_v4();
+        let second = uuid::Uuid::new_v4();
+        History::record(&persistence, first)
+            .await
+            .expect("recording first typed history entry should succeed");
+        History::record(&persistence, second)
+            .await
+            .expect("recording second typed history entry should succeed");
+        History::record(&persistence, first)
+            .await
+            .expect("recording repeated typed history entry should succeed");
+
+        assert_eq!(
+            History::recent(&persistence, 2)
+                .await
+                .expect("reading recent history should succeed"),
+            vec![first, second]
+        );
+        assert!(
+            History::recent(&persistence, 0)
+                .await
+                .expect("reading empty recent history should succeed")
+                .is_empty()
+        );
+        let frequency = History::frequency(&persistence)
+            .await
+            .expect("reading history frequency should succeed");
+        assert_eq!(frequency.get(&first), Some(&2));
+        assert_eq!(frequency.get(&second), Some(&1));
     }
 
     #[test]
-    fn test_record_launch() {
+    fn test_config_save_and_load() {
         let persistence = InMemoryPersistence::new();
-        assert!(block_on(persistence.record_launch("editor")).is_ok());
+        let config = AppConfig {
+            hotkey: "Ctrl+Space".to_owned(),
+            max_results: 12,
+            ..AppConfig::default()
+        };
+
+        persistence
+            .save(&config)
+            .expect("saving config should succeed");
+
+        assert_eq!(
+            persistence.load().expect("loading config should succeed"),
+            config
+        );
     }
 }
