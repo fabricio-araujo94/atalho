@@ -88,20 +88,29 @@ mod tests {
     #[test]
     fn test_stubs_return_unsupported() {
         let mut hotkey = StubGlobalHotkey::new();
-        assert!(
-            hotkey
-                .register(HotkeyModifiers::ALT, KeyCode::Space)
-                .is_err()
+        assert_eq!(
+            hotkey.register(HotkeyModifiers::ALT, KeyCode::Space),
+            Err(AppError::unsupported_platform())
         );
-        assert!(hotkey.unregister(1).is_err());
+        assert_eq!(hotkey.unregister(1), Err(AppError::unsupported_platform()));
+        assert_eq!(hotkey.unregister_all(), Ok(()));
 
         let mut window = StubWindowHelper::new();
-        assert!(window.set_borderless(0).is_err());
-        assert!(window.center_on_primary_monitor().is_err());
-        assert!(window.set_topmost(true).is_err());
-        assert!(window.focus().is_err());
+        assert_eq!(
+            window.set_borderless(0),
+            Err(AppError::unsupported_platform())
+        );
+        assert_eq!(
+            window.center_on_primary_monitor(),
+            Err(AppError::unsupported_platform())
+        );
+        assert_eq!(
+            window.set_topmost(true),
+            Err(AppError::unsupported_platform())
+        );
+        assert_eq!(window.focus(), Err(AppError::unsupported_platform()));
 
         let fg = StubForegroundManager::new();
-        assert!(fg.bring_to_front(0).is_err());
+        assert_eq!(fg.bring_to_front(0), Err(AppError::unsupported_platform()));
     }
 }
