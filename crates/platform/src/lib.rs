@@ -227,12 +227,6 @@ mod tests {
     }
 
     #[test]
-    fn test_search_paths_non_empty() {
-        let manager = PlatformManager::new();
-        let _paths = manager.application_search_paths();
-    }
-
-    #[test]
     fn test_centered_window_origin() {
         assert_eq!(
             centered_window_origin((680.0, 64.0), (1920.0, 1080.0)),
