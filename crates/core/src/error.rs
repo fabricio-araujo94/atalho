@@ -133,10 +133,8 @@ mod tests {
         let err3 = AppError::match_failed("timeout");
         let io_err1 = AppError::io_failed("disk unavailable");
         let io_err2 = AppError::io_failed("disk unavailable");
-        let io_not_found = AppError::from(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "missing",
-        ));
+        let io_not_found =
+            AppError::from(std::io::Error::new(std::io::ErrorKind::NotFound, "missing"));
         let io_perm = AppError::from(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "missing",

@@ -464,9 +464,11 @@ mod tests {
         let token = CancellationToken::new();
         token.cancel();
 
-        assert!(matcher
-            .search_with_cancellation("calc", &entries, &token)
-            .is_none());
+        assert!(
+            matcher
+                .search_with_cancellation("calc", &entries, &token)
+                .is_none()
+        );
     }
 
     #[test]

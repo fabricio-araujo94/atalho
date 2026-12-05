@@ -190,11 +190,11 @@ mod tests {
                 .expect("reading recent history should succeed"),
             vec![first, second]
         );
-        assert!(
+        assert_eq!(
             History::recent(&persistence, 0)
                 .await
-                .expect("reading empty recent history should succeed")
-                .is_empty()
+                .expect("reading empty recent history should succeed"),
+            Vec::<uuid::Uuid>::new()
         );
         let frequency = History::frequency(&persistence)
             .await
