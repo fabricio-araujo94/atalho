@@ -586,15 +586,32 @@ mod tests {
 
     #[test]
     fn test_to_win32_modifiers() {
-        let mods = HotkeyModifiers {
-            alt: true,
-            ctrl: false,
-            shift: false,
-            win: false,
-        };
-        let win_mods = to_win32_modifiers(mods);
-        assert_eq!(win_mods.0 & MOD_ALT.0, MOD_ALT.0);
-        assert_eq!(win_mods.0 & MOD_NOREPEAT.0, MOD_NOREPEAT.0);
+        assert_eq!(to_win32_modifiers(HotkeyModifiers::NONE), MOD_NOREPEAT);
+        assert_eq!(
+            to_win32_modifiers(HotkeyModifiers::ALT),
+            MOD_ALT | MOD_NOREPEAT
+        );
+        assert_eq!(
+            to_win32_modifiers(HotkeyModifiers::CTRL),
+            MOD_CONTROL | MOD_NOREPEAT
+        );
+        assert_eq!(
+            to_win32_modifiers(HotkeyModifiers::SHIFT),
+            MOD_SHIFT | MOD_NOREPEAT
+        );
+        assert_eq!(
+            to_win32_modifiers(HotkeyModifiers::WIN),
+            MOD_WIN | MOD_NOREPEAT
+        );
+        assert_eq!(
+            to_win32_modifiers(HotkeyModifiers {
+                alt: true,
+                ctrl: true,
+                shift: false,
+                win: false,
+            }),
+            MOD_ALT | MOD_CONTROL | MOD_NOREPEAT
+        );
     }
 
     #[test]
@@ -610,19 +627,24 @@ mod tests {
 
     #[test]
     fn test_win32_result_success_and_failure() {
-        assert!(win32_result(BOOL(1), "TestSuccess").is_ok());
-        let failure = win32_result(BOOL(0), "TestFailure");
-        assert!(failure.is_err());
+        assert_eq!(win32_result(BOOL(1), "TestSuccess"), Ok(()));
+        let error = win32_result(BOOL(0), "TestFailure").expect_err("BOOL(0) must return an error");
+        assert!(
+            matches!(error, AppError::PlatformFailed(message) if message.contains("TestFailure"))
+        );
 
-        assert!(win32_result(Ok(()), "TestOk").is_ok());
+        assert_eq!(win32_result(Ok(()), "TestOk"), Ok(()));
     }
 
     #[test]
-    fn test_window_helper_mock_hwnd() {
-        // Documented limitation: Mock HWNDs without an active desktop window
-        // cannot execute live Win32 repositioning, but constructor and state binding work.
-        let mock_hwnd = 0x1234_5678 as Hwnd;
-        let helper = WindowsWindowHelper::with_hwnd(mock_hwnd);
-        assert!(helper.hwnd.is_some());
+    fn test_window_helper_focus_without_hwnd_returns_error() {
+        let helper = WindowsWindowHelper::new();
+
+        assert_eq!(
+            helper.focus(),
+            Err(AppError::platform_failed(
+                "No active window handle assigned to WindowHelper"
+            ))
+        );
     }
 }
