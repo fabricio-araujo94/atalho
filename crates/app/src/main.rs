@@ -356,8 +356,11 @@ mod tests {
 
     #[test]
     fn parse_hotkey_accepts_case_insensitive_function_keys() {
-        assert_eq!(parse_hotkey("alt+F12").1, KeyCode::F(12));
-        assert_eq!(parse_hotkey("F24").1, KeyCode::F(24));
+        assert_eq!(
+            parse_hotkey("alt+F12"),
+            (HotkeyModifiers::ALT, KeyCode::F(12))
+        );
+        assert_eq!(parse_hotkey("F24"), (HotkeyModifiers::NONE, KeyCode::F(24)));
     }
 
     #[test]
@@ -369,7 +372,10 @@ mod tests {
 
     #[test]
     fn parse_hotkey_accepts_exactly_one_unicode_scalar_as_a_key() {
-        assert_eq!(parse_hotkey("alt+é").1, KeyCode::Char('é'));
+        assert_eq!(
+            parse_hotkey("alt+é"),
+            (HotkeyModifiers::ALT, KeyCode::Char('é'))
+        );
         assert_eq!(parse_hotkey("ab").1, KeyCode::Space);
     }
 }
