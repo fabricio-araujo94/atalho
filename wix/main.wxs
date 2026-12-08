@@ -37,6 +37,7 @@
     <UI>
       <UIRef Id="WixUI_FeatureTree" />
     </UI>
+    <WixVariable Id="WixUILicenseRtf" Value="wix/license.rtf" />
   </Product>
 
   <Fragment>
