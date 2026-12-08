@@ -462,6 +462,10 @@ mod tests {
     use super::*;
     use atalho_core::{AppSource, Indexer, Matcher, ScoredMatch};
     use persistence::InMemoryPersistence;
+    use std::sync::{
+        Condvar, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
 
     #[test]
     fn cancelled_search_does_not_publish_events() {
@@ -541,6 +545,54 @@ mod tests {
         }
     }
 
+    struct BlockingFirstMatcher {
+        first_started: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release_first: Arc<(Mutex<bool>, Condvar)>,
+        search_count: AtomicUsize,
+    }
+
+    impl Matcher for BlockingFirstMatcher {
+        fn search(&self, query: &str, entries: &[AppEntry]) -> Vec<ScoredMatch> {
+            if self.search_count.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.first_started
+                    .lock()
+                    .expect("locking first-search signal should succeed")
+                    .take()
+                    .expect("first-search signal should be available")
+                    .send(())
+                    .expect("test should still be waiting for first-search signal");
+
+                let (released, release_changed) = &*self.release_first;
+                let mut released = released
+                    .lock()
+                    .expect("locking first-search gate should succeed");
+                while !*released {
+                    released = release_changed
+                        .wait(released)
+                        .expect("waiting on first-search gate should succeed");
+                }
+                drop(released);
+            }
+
+            SimpleMatcher.search(query, entries)
+        }
+    }
+
+    async fn wait_for_cache(service: &SearchService) {
+        let cache = service.cache();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if !cache.read().await.is_empty() {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "background indexing timed out"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     #[tokio::test]
     async fn test_search_service_immediate_search() {
         let app1 = AppEntry::new("Calculator", "calc.exe", AppSource::StartMenu);
@@ -557,8 +609,7 @@ mod tests {
             panic!("service initialization failed: {err}");
         }
 
-        // Wait for background scan to populate cache
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        wait_for_cache(&service).await;
 
         let response = match service.search(SearchRequest::new("calc", 10)).await {
             Ok(response) => response,
@@ -578,45 +629,81 @@ mod tests {
         let indexer = Arc::new(DummyIndexer {
             apps: vec![app1, app2],
         });
-        let matcher = Arc::new(SimpleMatcher);
+        let (first_started_tx, first_started_rx) = tokio::sync::oneshot::channel();
+        let release_first = Arc::new((Mutex::new(false), Condvar::new()));
+        let matcher = Arc::new(BlockingFirstMatcher {
+            first_started: Mutex::new(Some(first_started_tx)),
+            release_first: Arc::clone(&release_first),
+            search_count: AtomicUsize::new(0),
+        });
         let persistence = Arc::new(InMemoryPersistence::new());
 
         let service =
-            SearchService::with_debounce(indexer, matcher, persistence, Duration::from_millis(50));
+            SearchService::with_debounce(indexer, matcher, persistence, Duration::from_millis(10));
         if let Err(err) = service.initialize().await {
             panic!("service initialization failed: {err}");
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        wait_for_cache(&service).await;
 
         let mut rx = service.subscribe();
 
-        // Submit query 1, then immediately cancel with query 2
         service.submit_query(SearchRequest::new("Chr", 10));
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::timeout(Duration::from_secs(2), first_started_rx)
+            .await
+            .expect("first search should pass its debounce")
+            .expect("first search should signal when matching begins");
         service.submit_query(SearchRequest::new("Chromium", 10));
 
-        // Consume events
-        let mut got_chromium_result = false;
-        let timeout = tokio::time::sleep(Duration::from_millis(200));
-        tokio::pin!(timeout);
+        {
+            let (released, release_changed) = &*release_first;
+            *released
+                .lock()
+                .expect("locking first-search gate should succeed") = true;
+            release_changed.notify_one();
+        }
+
+        let current_result = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match rx.recv().await {
+                    Ok(SearchEvent::Results(response)) => {
+                        assert_eq!(
+                            response.results.len(),
+                            1,
+                            "obsolete query results must not be published"
+                        );
+                        assert_eq!(
+                            response.results[0].entry.name, "Chromium",
+                            "only the current query's results should be published"
+                        );
+                        break response;
+                    }
+                    Ok(SearchEvent::Loading | SearchEvent::Error(_)) => {}
+                    Err(error) => panic!("search event channel failed: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("current search result should arrive");
+        assert_eq!(current_result.results[0].entry.name, "Chromium");
 
         loop {
-            tokio::select! {
-                ev = rx.recv() => {
-                    if let Ok(SearchEvent::Results(res)) = ev
-                        && res.results.len() == 1 && res.results[0].entry.name == "Chromium"
-                    {
-                        got_chromium_result = true;
-                        break;
-                    }
-                }
-                () = &mut timeout => {
-                    break;
+            match rx.try_recv() {
+                Ok(SearchEvent::Results(response)) => assert!(
+                    response
+                        .results
+                        .iter()
+                        .all(|result| result.entry.name == "Chromium"),
+                    "obsolete query results must not be published"
+                ),
+                Ok(SearchEvent::Loading | SearchEvent::Error(_))
+                | Err(
+                    broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed,
+                ) => break,
+                Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                    panic!("search event receiver lagged by {skipped} events");
                 }
             }
         }
-
-        assert!(got_chromium_result);
     }
 
     #[tokio::test]
