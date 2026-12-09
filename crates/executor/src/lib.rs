@@ -123,16 +123,26 @@ fn launch_application(app: &AppEntry) -> Result<()> {
         return windows_process::shell_execute(shortcut, None, app.requires_admin)
             .map_err(|error| launch_error(app, error));
     }
-    if app.requires_admin {
+    if uses_shell_execute(app) {
         return windows_process::shell_execute(
             &app.executable_path,
             app.arguments.as_deref(),
-            true,
+            app.requires_admin,
         )
         .map_err(|error| launch_error(app, error));
     }
     windows_process::create_process(&app.executable_path, app.arguments.as_deref())
         .map_err(|error| launch_error(app, error))
+}
+
+#[cfg(any(windows, test))]
+fn uses_shell_execute(app: &AppEntry) -> bool {
+    app.requires_admin
+        || app
+            .executable_path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("msc"))
 }
 
 #[cfg(not(windows))]
@@ -367,6 +377,22 @@ mod tests {
             std::process::id(),
             name
         ))
+    }
+
+    #[test]
+    fn msc_app_uses_shell_execute_association() {
+        let app = AppEntry::new("Console", "tools/console.MSC", AppSource::Path);
+
+        assert!(uses_shell_execute(&app));
+    }
+
+    #[test]
+    fn regular_app_uses_shell_execute_only_when_elevation_is_required() {
+        let app = AppEntry::new("Application", "tools/application.exe", AppSource::Path);
+        assert!(!uses_shell_execute(&app));
+
+        let elevated_app = app.with_admin_required(true);
+        assert!(uses_shell_execute(&elevated_app));
     }
 
     #[cfg(any(unix, windows))]
