@@ -96,6 +96,8 @@ pub enum Message {
     ThemeChanged(Theme),
     /// Clear the current query.
     ClearQuery,
+    /// Apply the available monitor width to the launcher window.
+    MonitorSizeReceived(window::Id, Option<iced::Size>),
     /// Select a result row by index.
     SelectResult(usize),
     /// Execute a result by index.
@@ -143,6 +145,7 @@ pub struct LauncherState {
     pub theme: Theme,
     /// Maximum number of displayed search results.
     pub max_results: usize,
+    window_width: f32,
     /// Total number of matches before truncation.
     pub total_results: usize,
     /// Last search duration in microseconds.
@@ -189,6 +192,7 @@ impl LauncherState {
             is_visible: true,
             theme,
             max_results,
+            window_width: style::WINDOW_WIDTH,
             total_results: 0,
             elapsed_us: 0,
             search_error: None,
@@ -245,18 +249,36 @@ impl LauncherState {
                         |(path, image)| Message::IconLoaded(path, image),
                     ));
                 }
-                let visible_rows = u16::try_from(self.results.len())
-                    .unwrap_or(u16::MAX)
-                    .min(style::MAX_VISIBLE_RESULTS);
-                let new_size = iced::Size::new(
-                    style::WINDOW_WIDTH,
-                    style::RESULT_ROW_HEIGHT
-                        .mul_add(f32::from(visible_rows), style::INITIAL_WINDOW_HEIGHT),
-                );
+                let new_size = iced::Size::new(self.window_width, self.window_height());
                 let resize_task = window::latest()
                     .then(move |id| id.map_or_else(Task::none, |id| window::resize(id, new_size)));
                 tasks.push(resize_task);
                 return Task::batch(tasks);
+            }
+            Message::MonitorSizeReceived(id, Some(monitor_size)) => {
+                self.window_width = style::responsive_window_width(monitor_size.width);
+                let new_size = iced::Size::new(self.window_width, self.window_height());
+                let minimum_width = self.window_width.min(style::MIN_WINDOW_WIDTH);
+                let horizontal_adjustment = (style::WINDOW_WIDTH - self.window_width) / 2.0;
+                return window::position(id).then(move |position| {
+                    let mut tasks = vec![
+                        window::resize(id, new_size),
+                        window::set_min_size(
+                            id,
+                            Some(iced::Size::new(minimum_width, style::INITIAL_WINDOW_HEIGHT)),
+                        ),
+                    ];
+                    if let Some(position) = position {
+                        tasks.push(window::move_to(
+                            id,
+                            iced::Point::new(position.x + horizontal_adjustment, position.y),
+                        ));
+                    }
+                    Task::batch(tasks)
+                });
+            }
+            Message::MonitorSizeReceived(_, None) => {
+                eprintln!("Unable to adapt launcher width: monitor dimensions are unavailable.");
             }
             Message::IconLoaded(path, image) => {
                 self.loading_icons.remove(&path);
@@ -296,7 +318,7 @@ impl LauncherState {
             Message::OpenSettings => {
                 self.settings_open = true;
                 self.is_visible = true;
-                let size = iced::Size::new(style::WINDOW_WIDTH, style::SETTINGS_WINDOW_HEIGHT);
+                let size = iced::Size::new(self.window_width, self.window_height());
                 return window::latest().then(move |id| {
                     id.map_or_else(Task::none, |id| {
                         Task::batch([window::minimize(id, false), window::resize(id, size)])
@@ -305,13 +327,7 @@ impl LauncherState {
             }
             Message::CloseSettings => {
                 self.settings_open = false;
-                let rows = u16::try_from(self.results.len())
-                    .unwrap_or(u16::MAX)
-                    .min(style::MAX_VISIBLE_RESULTS);
-                let size = iced::Size::new(
-                    style::WINDOW_WIDTH,
-                    style::RESULT_ROW_HEIGHT.mul_add(f32::from(rows), style::INITIAL_WINDOW_HEIGHT),
-                );
+                let size = iced::Size::new(self.window_width, self.window_height());
                 return window::latest()
                     .then(move |id| id.map_or_else(Task::none, |id| window::resize(id, size)));
             }
@@ -326,6 +342,17 @@ impl LauncherState {
             Message::UiCommand(command) => return self.handle_command(command),
         }
         Task::none()
+    }
+
+    fn window_height(&self) -> f32 {
+        if self.settings_open {
+            style::SETTINGS_WINDOW_HEIGHT
+        } else {
+            let visible_rows = u16::try_from(self.results.len())
+                .unwrap_or(u16::MAX)
+                .min(style::MAX_VISIBLE_RESULTS);
+            style::RESULT_ROW_HEIGHT.mul_add(f32::from(visible_rows), style::INITIAL_WINDOW_HEIGHT)
+        }
     }
 
     fn toggle_visibility(&mut self) -> Task<Message> {
@@ -427,7 +454,7 @@ impl UiCommandSource {
     }
 }
 
-/// Runs the Iced launcher with a 680×64 borderless, transparent, topmost window.
+/// Runs the Iced launcher in a centered, borderless, transparent, topmost window.
 ///
 /// The application should drain the query and execution channels on its async
 /// runtime, forwarding query requests to `SearchService::submit_query`.
@@ -449,7 +476,7 @@ pub fn run(
     let ui_commands = UiCommandSource::new(ui_commands);
     iced::application(
         move || {
-            LauncherState::new(
+            let state = LauncherState::new(
                 query_sender.clone(),
                 execute_sender.clone(),
                 search_events.clone(),
@@ -458,7 +485,8 @@ pub fn run(
                 max_results,
                 auto_start,
                 theme_name,
-            )
+            );
+            (state, responsive_window_task())
         },
         |state: &mut LauncherState, message| state.update(message),
         view,
@@ -485,10 +513,7 @@ pub fn run(
         minimizable: false,
         closeable: false,
         level: window::Level::AlwaysOnTop,
-        min_size: Some(iced::Size::new(
-            style::WINDOW_WIDTH,
-            style::INITIAL_WINDOW_HEIGHT,
-        )),
+        min_size: None,
         max_size: Some(iced::Size::new(
             style::WINDOW_WIDTH,
             style::MAX_WINDOW_HEIGHT,
@@ -498,6 +523,21 @@ pub fn run(
         ..window::Settings::default()
     })
     .run()
+}
+
+fn responsive_window_task() -> Task<Message> {
+    window::latest().then(|id| {
+        id.map_or_else(
+            || {
+                eprintln!("Unable to adapt launcher width: no active window was found.");
+                Task::none()
+            },
+            |id| {
+                window::monitor_size(id)
+                    .map(move |monitor_size| Message::MonitorSizeReceived(id, monitor_size))
+            },
+        )
+    })
 }
 
 fn centered_position(window_size: iced::Size, monitor_size: iced::Size) -> iced::Point {
@@ -518,15 +558,37 @@ pub fn view(state: &LauncherState) -> Element<'_, Message> {
     }
 
     let search_bar = row![
-        text(style::MAGNIFIER).size(style::ICON_SIZE),
+        container(text(style::MAGNIFIER).size(style::SEARCH_ICON_SIZE))
+            .center_x(style::SEARCH_ICON_SIZE)
+            .center_y(style::SEARCH_CONTROL_HEIGHT),
         text_input(style::SEARCH_PLACEHOLDER, &state.query)
             .on_input(Message::QueryChanged)
             .size(style::SEARCH_TEXT_SIZE)
             .padding(style::SEARCH_PADDING)
             .width(Fill),
-        button(text(style::CLEAR_GLYPH).size(style::ICON_SIZE))
-            .on_press(Message::ClearQuery)
-            .padding(style::BUTTON_PADDING),
+        button(
+            container(text(style::CLEAR_GLYPH).size(style::CLEAR_ICON_SIZE))
+                .center_x(Fill)
+                .center_y(Fill)
+        )
+        .on_press(Message::ClearQuery)
+        .width(style::CLEAR_BUTTON_SIZE)
+        .height(style::CLEAR_BUTTON_SIZE)
+        .padding(0)
+        .style(move |_theme, status| {
+            let background = match status {
+                button::Status::Hovered | button::Status::Pressed => {
+                    Some(state.theme.selection.into())
+                }
+                button::Status::Active | button::Status::Disabled => None,
+            };
+            button::Style {
+                background,
+                text_color: state.theme.foreground,
+                border: iced::Border::default().rounded(style::CORNER_RADIUS),
+                ..button::Style::default()
+            }
+        }),
     ]
     .spacing(style::ROW_SPACING)
     .align_y(Alignment::Center);
@@ -651,7 +713,7 @@ fn settings_view(state: &LauncherState) -> Element<'_, Message> {
     container(
         column![
             row![
-                text(style::SETTINGS_TITLE).size(style::SEARCH_TEXT_SIZE),
+                text(style::SETTINGS_TITLE).size(style::SETTINGS_TITLE_SIZE),
                 iced::widget::Space::new().width(Fill),
                 button(text(style::SETTINGS_CLOSE)).on_press(Message::CloseSettings),
             ]
