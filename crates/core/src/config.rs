@@ -28,7 +28,8 @@ pub struct SourceToggle {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
-    /// Global launcher hotkey.
+    /// Global launcher hotkey, with modifiers and key joined by `+` (for example, `Alt+Space`).
+    /// Invalid or unmappable Windows hotkeys warn and fall back to `Alt+Space`.
     pub hotkey: String,
     /// Maximum number of search results to display.
     pub max_results: usize,

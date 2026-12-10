@@ -39,7 +39,7 @@ fn main() -> atalho_core::Result<()> {
     let history: Arc<dyn History> = history;
     let config_store: Arc<dyn Config> = persistence;
     let config = config_store.load()?;
-    let (hotkey_modifiers, hotkey_key) = parse_hotkey(&config.hotkey);
+    let (hotkey_modifiers, hotkey_key) = configured_hotkey(&config.hotkey);
 
     let (tray_event_sender, tray_event_receiver) = std_mpsc::channel();
     let tray = TrayController::start(tray_event_sender.clone(), hotkey_modifiers, hotkey_key)?;
@@ -258,37 +258,78 @@ fn default_indexer(config: &AppConfig) -> Arc<DefaultIndexer> {
     Arc::new(DefaultIndexer::from_sources(&sources))
 }
 
-fn parse_hotkey(value: &str) -> (HotkeyModifiers, KeyCode) {
+fn configured_hotkey(value: &str) -> (HotkeyModifiers, KeyCode) {
+    parse_hotkey(value).unwrap_or_else(|error| {
+        warn!(
+            hotkey = %value,
+            %error,
+            "Invalid configured hotkey; using Alt+Space"
+        );
+        (HotkeyModifiers::ALT, KeyCode::Space)
+    })
+}
+
+fn parse_hotkey(value: &str) -> std::result::Result<(HotkeyModifiers, KeyCode), String> {
     let mut modifiers = HotkeyModifiers::NONE;
     let mut key = None;
     for part in value.split('+').map(str::trim) {
-        match part.to_ascii_lowercase().as_str() {
-            "alt" => modifiers.alt = true,
-            "ctrl" | "control" => modifiers.ctrl = true,
-            "shift" => modifiers.shift = true,
-            "win" | "super" | "windows" => modifiers.win = true,
-            "space" => key = Some(KeyCode::Space),
-            "enter" | "return" => key = Some(KeyCode::Return),
-            "escape" | "esc" => key = Some(KeyCode::Escape),
-            "tab" => key = Some(KeyCode::Tab),
-            "backspace" => key = Some(KeyCode::Backspace),
-            f if f.starts_with('f') => {
-                if let Some(rest) = f.strip_prefix('f')
-                    && let Ok(number) = rest.parse::<u8>()
-                    && (1..=24).contains(&number)
-                {
-                    key = Some(KeyCode::F(number));
+        if part.is_empty() {
+            return Err("hotkey contains an empty component".to_owned());
+        }
+
+        let parsed_key = match part.to_ascii_lowercase().as_str() {
+            "alt" => {
+                modifiers.alt = true;
+                None
+            }
+            "ctrl" | "control" => {
+                modifiers.ctrl = true;
+                None
+            }
+            "shift" => {
+                modifiers.shift = true;
+                None
+            }
+            "win" | "super" | "windows" => {
+                modifiers.win = true;
+                None
+            }
+            "space" => Some(KeyCode::Space),
+            "enter" | "return" => Some(KeyCode::Return),
+            "escape" | "esc" => Some(KeyCode::Escape),
+            "tab" => Some(KeyCode::Tab),
+            "backspace" => Some(KeyCode::Backspace),
+            "plus" => Some(KeyCode::Char('+')),
+            f if f.starts_with('f') && f.len() > 1 => {
+                let rest = f
+                    .strip_prefix('f')
+                    .ok_or_else(|| format!("invalid function key {part:?}"))?;
+                let number = rest.parse::<u8>().map_err(|_| {
+                    format!("invalid function key {part:?}; expected F1 through F24")
+                })?;
+                if !(1..=24).contains(&number) {
+                    return Err(format!(
+                        "invalid function key {part:?}; expected F1 through F24"
+                    ));
                 }
+                Some(KeyCode::F(number))
             }
             _ => {
                 let mut chars = part.chars();
-                if let (Some(character), None) = (chars.next(), chars.next()) {
-                    key = Some(KeyCode::Char(character));
+                match (chars.next(), chars.next()) {
+                    (Some(character), None) => Some(KeyCode::Char(character)),
+                    _ => return Err(format!("invalid hotkey key {part:?}")),
                 }
             }
+        };
+        if let Some(parsed_key) = parsed_key
+            && key.replace(parsed_key).is_some()
+        {
+            return Err("hotkey must contain exactly one key".to_owned());
         }
     }
-    (modifiers, key.unwrap_or(KeyCode::Space))
+    key.map(|key| (modifiers, key))
+        .ok_or_else(|| "hotkey must contain a key".to_owned())
 }
 
 fn start_auto_start_worker(
@@ -358,24 +399,41 @@ mod tests {
     fn parse_hotkey_accepts_case_insensitive_function_keys() {
         assert_eq!(
             parse_hotkey("alt+F12"),
-            (HotkeyModifiers::ALT, KeyCode::F(12))
+            Ok((HotkeyModifiers::ALT, KeyCode::F(12)))
         );
-        assert_eq!(parse_hotkey("F24"), (HotkeyModifiers::NONE, KeyCode::F(24)));
+        assert_eq!(
+            parse_hotkey("F24"),
+            Ok((HotkeyModifiers::NONE, KeyCode::F(24)))
+        );
+    }
+
+    #[test]
+    fn parse_hotkey_accepts_named_plus_key() {
+        assert_eq!(
+            parse_hotkey("alt+plus"),
+            Ok((HotkeyModifiers::ALT, KeyCode::Char('+')))
+        );
     }
 
     #[test]
     fn parse_hotkey_rejects_invalid_function_keys() {
-        assert_eq!(parse_hotkey("F0").1, KeyCode::Space);
-        assert_eq!(parse_hotkey("F25").1, KeyCode::Space);
-        assert_eq!(parse_hotkey("F٢").1, KeyCode::Space);
+        assert!(parse_hotkey("F0").is_err());
+        assert!(parse_hotkey("F25").is_err());
+        assert!(parse_hotkey("F٢").is_err());
+        assert!(parse_hotkey("Ctrl+").is_err());
+        assert!(parse_hotkey("Ctrl+A+B").is_err());
     }
 
     #[test]
     fn parse_hotkey_accepts_exactly_one_unicode_scalar_as_a_key() {
         assert_eq!(
             parse_hotkey("alt+é"),
-            (HotkeyModifiers::ALT, KeyCode::Char('é'))
+            Ok((HotkeyModifiers::ALT, KeyCode::Char('é')))
         );
-        assert_eq!(parse_hotkey("ab").1, KeyCode::Space);
+        assert!(parse_hotkey("ab").is_err());
+        assert_eq!(
+            configured_hotkey("invalid"),
+            (HotkeyModifiers::ALT, KeyCode::Space)
+        );
     }
 }

@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOD_ALT,
     MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey, SetFocus, UnregisterHotKey,
-    VK_ESCAPE, VK_F1, VK_MENU, VK_RETURN, VK_SPACE, VK_TAB, keybd_event,
+    VK_ESCAPE, VK_F1, VK_MENU, VK_RETURN, VK_SPACE, VK_TAB, VkKeyScanW, keybd_event,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, GWL_EXSTYLE, GWL_STYLE, GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST,
@@ -227,18 +227,104 @@ pub fn to_win32_modifiers(mods: HotkeyModifiers) -> HOT_KEY_MODIFIERS {
 }
 
 /// Maps domain [`KeyCode`] to Win32 Virtual-Key code.
-#[must_use]
-pub fn to_win32_vk(key: KeyCode) -> u32 {
+///
+/// Character keys are resolved using the active keyboard layout.
+///
+/// # Errors
+/// Returns [`AppError::PlatformFailed`] when the key cannot be mapped to a Win32 virtual key.
+pub fn to_win32_vk(key: KeyCode) -> Result<u32> {
+    map_key_code(key).map(|(vk, _)| vk)
+}
+
+fn map_key_code(key: KeyCode) -> Result<(u32, HotkeyModifiers)> {
     match key {
-        KeyCode::Space => u32::from(VK_SPACE.0),
-        KeyCode::Return => u32::from(VK_RETURN.0),
-        KeyCode::Escape => u32::from(VK_ESCAPE.0),
-        KeyCode::Tab => u32::from(VK_TAB.0),
-        KeyCode::Backspace => 0x08, // VK_BACK
-        KeyCode::Char(c) => u32::from(c.to_ascii_uppercase() as u8),
-        KeyCode::F(n) if (1..=24).contains(&n) => u32::from(VK_F1.0) + u32::from(n - 1),
-        KeyCode::F(_) => u32::from(VK_F1.0),
-        KeyCode::Raw(code) => code,
+        KeyCode::Space => Ok((u32::from(VK_SPACE.0), HotkeyModifiers::NONE)),
+        KeyCode::Return => Ok((u32::from(VK_RETURN.0), HotkeyModifiers::NONE)),
+        KeyCode::Escape => Ok((u32::from(VK_ESCAPE.0), HotkeyModifiers::NONE)),
+        KeyCode::Tab => Ok((u32::from(VK_TAB.0), HotkeyModifiers::NONE)),
+        KeyCode::Backspace => Ok((0x08, HotkeyModifiers::NONE)),
+        KeyCode::Char(character) => map_character(character),
+        KeyCode::F(number) if (1..=24).contains(&number) => Ok((
+            u32::from(VK_F1.0) + u32::from(number - 1),
+            HotkeyModifiers::NONE,
+        )),
+        KeyCode::F(number) => Err(AppError::platform_failed(format!(
+            "Function key F{number} is outside the supported range F1-F24"
+        ))),
+        KeyCode::Raw(code) if (1..=0xFF).contains(&code) => Ok((code, HotkeyModifiers::NONE)),
+        KeyCode::Raw(code) => Err(AppError::platform_failed(format!(
+            "Raw virtual-key code {code:#X} is not a valid Win32 virtual key"
+        ))),
+    }
+}
+
+fn map_character(character: char) -> Result<(u32, HotkeyModifiers)> {
+    let character = if character.is_ascii_alphabetic() {
+        character.to_ascii_lowercase()
+    } else {
+        character
+    };
+    let code_unit = u16::try_from(u32::from(character)).map_err(|_| {
+        AppError::platform_failed(format!(
+            "Character {character:?} cannot be represented by the active Windows keyboard layout"
+        ))
+    })?;
+    // SAFETY: The input is a valid UTF-16 code unit and VkKeyScanW only queries the active layout.
+    let mapping = unsafe { VkKeyScanW(code_unit) };
+    decode_vk_scan_result(character, mapping)
+}
+
+fn decode_vk_scan_result(character: char, mapping: i16) -> Result<(u32, HotkeyModifiers)> {
+    if mapping == -1 {
+        return Err(AppError::platform_failed(format!(
+            "Character {character:?} is not available in the active Windows keyboard layout"
+        )));
+    }
+
+    let packed = u16::from_ne_bytes(mapping.to_ne_bytes());
+    let vk = u32::from(packed & 0x00FF);
+    if vk == 0 {
+        return Err(AppError::platform_failed(format!(
+            "Character {character:?} does not map to a valid Win32 virtual key"
+        )));
+    }
+    let shift_state = u8::try_from(packed >> 8).map_err(|_| {
+        AppError::platform_failed(format!(
+            "Character {character:?} has an invalid keyboard modifier state"
+        ))
+    })?;
+    if shift_state & !0x07 != 0 {
+        return Err(AppError::platform_failed(format!(
+            "Character {character:?} requires an unsupported keyboard modifier state"
+        )));
+    }
+
+    Ok((
+        vk,
+        HotkeyModifiers {
+            shift: shift_state & 0x01 != 0,
+            ctrl: shift_state & 0x02 != 0,
+            alt: shift_state & 0x04 != 0,
+            win: false,
+        },
+    ))
+}
+
+fn to_win32_hotkey(modifiers: HotkeyModifiers, key: KeyCode) -> Result<(HOT_KEY_MODIFIERS, u32)> {
+    let (vk, required_modifiers) = map_key_code(key)?;
+    let combined_modifiers = combine_hotkey_modifiers(modifiers, required_modifiers);
+    Ok((to_win32_modifiers(combined_modifiers), vk))
+}
+
+const fn combine_hotkey_modifiers(
+    configured: HotkeyModifiers,
+    required: HotkeyModifiers,
+) -> HotkeyModifiers {
+    HotkeyModifiers {
+        alt: configured.alt || required.alt,
+        ctrl: configured.ctrl || required.ctrl,
+        shift: configured.shift || required.shift,
+        win: configured.win || required.win,
     }
 }
 
@@ -276,8 +362,20 @@ impl WindowsGlobalHotkey {
 impl GlobalHotkey for WindowsGlobalHotkey {
     fn register(&mut self, mods: HotkeyModifiers, key: KeyCode) -> Result<()> {
         let id = Self::DEFAULT_HOTKEY_ID;
-        let fs_modifiers = to_win32_modifiers(mods);
-        let vk = to_win32_vk(key);
+        let (fs_modifiers, vk) = match to_win32_hotkey(mods, key) {
+            Ok(mapped) => mapped,
+            Err(error) => {
+                tracing::warn!(
+                    ?key,
+                    error = %error,
+                    "Could not map configured global hotkey; using Alt+Space"
+                );
+                (
+                    to_win32_modifiers(HotkeyModifiers::ALT),
+                    u32::from(VK_SPACE.0),
+                )
+            }
+        };
 
         // SAFETY: Binding to thread message queue via null HWND.
         let raw_result =
@@ -616,13 +714,52 @@ mod tests {
 
     #[test]
     fn test_to_win32_vk() {
-        assert_eq!(to_win32_vk(KeyCode::Space), 0x20);
-        assert_eq!(to_win32_vk(KeyCode::Return), 0x0D);
-        assert_eq!(to_win32_vk(KeyCode::Escape), 0x1B);
-        assert_eq!(to_win32_vk(KeyCode::Char('a')), 0x41);
-        assert_eq!(to_win32_vk(KeyCode::Char('Z')), 0x5A);
-        assert_eq!(to_win32_vk(KeyCode::F(1)), u32::from(VK_F1.0));
-        assert_eq!(to_win32_vk(KeyCode::F(12)), u32::from(VK_F1.0) + 11);
+        assert_eq!(to_win32_vk(KeyCode::Space), Ok(0x20));
+        assert_eq!(to_win32_vk(KeyCode::Return), Ok(0x0D));
+        assert_eq!(to_win32_vk(KeyCode::Escape), Ok(0x1B));
+        assert_eq!(to_win32_vk(KeyCode::F(1)), Ok(u32::from(VK_F1.0)));
+        assert_eq!(to_win32_vk(KeyCode::F(12)), Ok(u32::from(VK_F1.0) + 11));
+        assert_eq!(
+            to_win32_vk(KeyCode::Char('a')),
+            to_win32_vk(KeyCode::Char('A'))
+        );
+        assert!(to_win32_vk(KeyCode::F(0)).is_err());
+        assert!(to_win32_vk(KeyCode::F(25)).is_err());
+        assert!(to_win32_vk(KeyCode::Raw(0x100)).is_err());
+    }
+
+    #[test]
+    fn vk_key_scan_result_maps_oem_punctuation_and_required_modifiers() {
+        let dash_mapping = i16::from_ne_bytes(0x00BD_u16.to_ne_bytes());
+        assert_eq!(
+            decode_vk_scan_result('-', dash_mapping),
+            Ok((0xBD, HotkeyModifiers::NONE))
+        );
+
+        let plus_mapping = i16::from_ne_bytes(0x01BB_u16.to_ne_bytes());
+        assert_eq!(
+            decode_vk_scan_result('+', plus_mapping),
+            Ok((0xBB, HotkeyModifiers::SHIFT))
+        );
+        assert!(decode_vk_scan_result('é', -1).is_err());
+    }
+
+    #[test]
+    fn configured_and_layout_required_modifiers_are_combined() {
+        let combined = combine_hotkey_modifiers(
+            HotkeyModifiers::ALT,
+            HotkeyModifiers {
+                alt: false,
+                ctrl: true,
+                shift: true,
+                win: false,
+            },
+        );
+
+        assert_eq!(
+            to_win32_modifiers(combined),
+            MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT
+        );
     }
 
     #[test]
