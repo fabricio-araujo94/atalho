@@ -160,7 +160,7 @@ fn launch_application(app: &AppEntry) -> Result<()> {
 #[cfg(windows)]
 fn launch_command(command: &CommandEntry) -> Result<()> {
     let path = Path::new(&command.command);
-    windows_process::create_process(path, Some(&command.args.join(" "))).map_err(|error| {
+    windows_process::create_process_with_args(path, &command.args).map_err(|error| {
         AppError::execution_failed(format!(
             "Failed to execute command '{}': {error}",
             command.title
@@ -194,6 +194,68 @@ fn split_arguments(arguments: &str) -> Vec<&str> {
     arguments.split_whitespace().collect()
 }
 
+#[cfg(any(windows, test))]
+fn quote_windows_argument(argument: &[u16]) -> Vec<u16> {
+    let mut quoted = vec![u16::from(b'"')];
+    let mut backslashes = 0;
+
+    for &unit in argument {
+        if unit == u16::from(b'\\') {
+            backslashes += 1;
+        } else if unit == u16::from(b'"') {
+            quoted.extend(std::iter::repeat_n(u16::from(b'\\'), backslashes * 2 + 1));
+            quoted.push(unit);
+            backslashes = 0;
+        } else {
+            quoted.extend(std::iter::repeat_n(u16::from(b'\\'), backslashes));
+            quoted.push(unit);
+            backslashes = 0;
+        }
+    }
+
+    quoted.extend(std::iter::repeat_n(u16::from(b'\\'), backslashes * 2));
+    quoted.push(u16::from(b'"'));
+    quoted
+}
+
+#[cfg(any(windows, test))]
+fn quote_cmd_argument(argument: &[u16]) -> Vec<u16> {
+    let mut quoted = Vec::with_capacity(argument.len() + 2);
+    quoted.push(u16::from(b'"'));
+    quoted.extend_from_slice(argument);
+    quoted.push(u16::from(b'"'));
+    quoted
+}
+
+#[cfg(any(windows, test))]
+fn validate_batch_component(
+    value: &[u16],
+    allow_parentheses: bool,
+) -> std::result::Result<(), String> {
+    let shell_metacharacters = [
+        u16::from(b'&'),
+        u16::from(b'|'),
+        u16::from(b'<'),
+        u16::from(b'>'),
+        u16::from(b'^'),
+        u16::from(b'%'),
+        u16::from(b'!'),
+        u16::from(b'"'),
+    ];
+    if value.iter().any(|unit| {
+        *unit < 0x20
+            || *unit == 0x7f
+            || shell_metacharacters.contains(unit)
+            || (!allow_parentheses && matches!(*unit, 0x28 | 0x29))
+    }) {
+        return Err(
+            "batch paths and arguments cannot contain cmd.exe metacharacters or control characters"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 mod windows_process {
     use std::ffi::OsStr;
@@ -207,6 +269,14 @@ mod windows_process {
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     use windows::core::{PCWSTR, PWSTR};
+
+    use super::{quote_cmd_argument, quote_windows_argument, validate_batch_component};
+
+    #[derive(Clone, Copy)]
+    enum Arguments<'a> {
+        Raw(Option<&'a str>),
+        Separate(&'a [String]),
+    }
 
     struct OwnedHandle(HANDLE);
 
@@ -271,8 +341,25 @@ mod windows_process {
         }
     }
 
-    pub fn create_process(path: &Path, arguments: Option<&str>) -> windows::core::Result<()> {
-        let path_wide = wide(path.as_os_str());
+    pub fn create_process(path: &Path, arguments: Option<&str>) -> std::result::Result<(), String> {
+        create_process_with_arguments(path, Arguments::Raw(arguments))
+    }
+
+    pub fn create_process_with_args(
+        path: &Path,
+        arguments: &[String],
+    ) -> std::result::Result<(), String> {
+        create_process_with_arguments(path, Arguments::Separate(arguments))
+    }
+
+    fn create_process_with_arguments(
+        path: &Path,
+        arguments: Arguments<'_>,
+    ) -> std::result::Result<(), String> {
+        let path_wide: Vec<_> = path.as_os_str().encode_wide().collect();
+        if path_wide.contains(&0) {
+            return Err("process path contains a null character".to_owned());
+        }
         let is_batch = path
             .extension()
             .and_then(OsStr::to_str)
@@ -280,30 +367,11 @@ mod windows_process {
                 extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
             });
         let (application_name, mut command_line) = if is_batch {
-            let command_interpreter =
-                std::env::var_os("COMSPEC").unwrap_or_else(|| OsStr::new("cmd.exe").to_os_string());
-            let application_name = Path::new(&command_interpreter)
-                .is_absolute()
-                .then(|| wide(&command_interpreter));
-            let command = format!(
-                "\"{}\" /D /S /C \"\"{}\" {}\"",
-                command_interpreter.to_string_lossy(),
-                path.display(),
-                arguments.unwrap_or_default()
-            );
-            (application_name, wide(OsStr::new(&command)))
+            build_batch_command_line(&path_wide, arguments)?
         } else {
-            let command = match arguments {
-                Some(arguments) if !arguments.is_empty() => {
-                    format!("\"{}\" {arguments}", path.display())
-                }
-                _ => format!("\"{}\"", path.display()),
-            };
-            (
-                path.is_absolute().then_some(path_wide),
-                wide(OsStr::new(&command)),
-            )
+            build_executable_command_line(path, &path_wide, arguments)?
         };
+        command_line.push(0);
 
         let startup_info = STARTUPINFOW {
             cb: u32::try_from(size_of::<STARTUPINFOW>()).unwrap_or(u32::MAX),
@@ -331,15 +399,107 @@ mod windows_process {
                     .map_or(PCWSTR::null(), |directory| PCWSTR(directory.as_ptr())),
                 &raw const startup_info,
                 &raw mut process_info,
-            )?;
+            )
+            .map_err(|error| error.to_string())?;
         }
         let _process = OwnedHandle(process_info.hProcess);
         let _thread = OwnedHandle(process_info.hThread);
         Ok(())
     }
 
+    fn build_batch_command_line(
+        path_wide: &[u16],
+        arguments: Arguments<'_>,
+    ) -> std::result::Result<(Option<Vec<u16>>, Vec<u16>), String> {
+        validate_batch_component(path_wide, true)?;
+
+        let command_interpreter =
+            std::env::var_os("COMSPEC").unwrap_or_else(|| OsStr::new("cmd.exe").to_os_string());
+        let interpreter_wide: Vec<_> = command_interpreter.encode_wide().collect();
+        let application_name = Path::new(&command_interpreter)
+            .is_absolute()
+            .then(|| wide(&command_interpreter));
+        let mut command_line = quote_windows_argument(&interpreter_wide);
+        append_ascii(&mut command_line, " /D /S /C \"");
+        command_line.extend(quote_cmd_argument(path_wide));
+        append_batch_arguments(&mut command_line, arguments)?;
+        command_line.push(u16::from(b'"'));
+
+        Ok((application_name, command_line))
+    }
+
+    fn append_batch_arguments(
+        command_line: &mut Vec<u16>,
+        arguments: Arguments<'_>,
+    ) -> std::result::Result<(), String> {
+        match arguments {
+            Arguments::Raw(Some(arguments)) if !arguments.is_empty() => {
+                let arguments_wide: Vec<_> = arguments.encode_utf16().collect();
+                validate_batch_component(&arguments_wide, false)?;
+                command_line.push(u16::from(b' '));
+                command_line.extend(arguments_wide);
+            }
+            Arguments::Separate(arguments) => {
+                append_separate_arguments(command_line, arguments, true)?;
+            }
+            Arguments::Raw(_) => {}
+        }
+        Ok(())
+    }
+
+    fn build_executable_command_line(
+        path: &Path,
+        path_wide: &[u16],
+        arguments: Arguments<'_>,
+    ) -> std::result::Result<(Option<Vec<u16>>, Vec<u16>), String> {
+        let mut command_line = quote_windows_argument(path_wide);
+        match arguments {
+            Arguments::Raw(Some(arguments)) if !arguments.is_empty() => {
+                let arguments_wide: Vec<_> = arguments.encode_utf16().collect();
+                if arguments_wide.contains(&0) {
+                    return Err("process arguments contain a null character".to_owned());
+                }
+                command_line.push(u16::from(b' '));
+                command_line.extend(arguments_wide);
+            }
+            Arguments::Separate(arguments) => {
+                append_separate_arguments(&mut command_line, arguments, false)?;
+            }
+            Arguments::Raw(_) => {}
+        }
+        let application_name = path.is_absolute().then(|| wide(path.as_os_str()));
+        Ok((application_name, command_line))
+    }
+
+    fn append_separate_arguments(
+        command_line: &mut Vec<u16>,
+        arguments: &[String],
+        validate_for_batch: bool,
+    ) -> std::result::Result<(), String> {
+        for argument in arguments {
+            let argument_wide: Vec<_> = argument.encode_utf16().collect();
+            if argument_wide.contains(&0) {
+                return Err("process argument contains a null character".to_owned());
+            }
+            if validate_for_batch {
+                validate_batch_component(&argument_wide, true)?;
+            }
+            command_line.push(u16::from(b' '));
+            command_line.extend(if validate_for_batch {
+                quote_cmd_argument(&argument_wide)
+            } else {
+                quote_windows_argument(&argument_wide)
+            });
+        }
+        Ok(())
+    }
+
     fn wide(value: &OsStr) -> Vec<u16> {
         value.encode_wide().chain([0]).collect()
+    }
+
+    fn append_ascii(command_line: &mut Vec<u16>, value: &str) {
+        command_line.extend(value.encode_utf16());
     }
 }
 
@@ -393,6 +553,46 @@ mod tests {
 
         let elevated_app = app.with_admin_required(true);
         assert!(uses_shell_execute(&elevated_app));
+    }
+
+    #[test]
+    fn windows_argument_quoting_preserves_spaces_quotes_and_trailing_backslashes() {
+        let quote = |argument: &str| {
+            String::from_utf16(&quote_windows_argument(
+                &argument.encode_utf16().collect::<Vec<_>>(),
+            ))
+            .expect("quoted UTF-16 should be valid")
+        };
+
+        assert_eq!(quote("two words"), "\"two words\"");
+        assert_eq!(quote("a\"b"), "\"a\\\"b\"");
+        assert_eq!(quote("C:\\tail\\"), "\"C:\\tail\\\\\"");
+        assert_eq!(quote(""), "\"\"");
+    }
+
+    #[test]
+    fn batch_quoting_preserves_trailing_backslashes() {
+        let argument: Vec<_> = "C:\\tail\\".encode_utf16().collect();
+        let quoted = String::from_utf16(&quote_cmd_argument(&argument))
+            .expect("quoted UTF-16 should be valid");
+
+        assert_eq!(quoted, "\"C:\\tail\\\"");
+    }
+
+    #[test]
+    fn batch_validation_rejects_shell_metacharacters_and_controls() {
+        let validate = |value: &str, allow_parentheses| {
+            validate_batch_component(&value.encode_utf16().collect::<Vec<_>>(), allow_parentheses)
+        };
+
+        assert!(validate("safe argument with spaces", true).is_ok());
+        assert!(validate("C:\\Program Files (x86)\\tool.bat", true).is_ok());
+        assert!(validate("safe & unsafe", true).is_err());
+        assert!(validate("C:\\tools\\%TEMP%\\tool.bat", true).is_err());
+        assert!(validate("argument\"breakout", true).is_err());
+        assert!(validate("C:\\tools & stuff\\tool.bat", true).is_err());
+        assert!(validate("line\nbreak", true).is_err());
+        assert!(validate("group (one)", false).is_err());
     }
 
     #[cfg(any(unix, windows))]
