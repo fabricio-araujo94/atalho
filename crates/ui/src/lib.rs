@@ -211,6 +211,18 @@ impl LauncherState {
     /// Updates state and sends side-effectful work through async channels.
     #[allow(clippy::too_many_lines)]
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        if self.settings_open
+            && matches!(
+                &message,
+                Message::SelectionUp
+                    | Message::SelectionDown
+                    | Message::ExecuteSelected
+                    | Message::ExecuteResult(_)
+            )
+        {
+            return Task::none();
+        }
+
         match message {
             Message::QueryChanged(query) => {
                 self.query.clone_from(&query);
@@ -984,6 +996,49 @@ mod tests {
             execute_receiver.try_recv().ok().map(|entry| entry.name),
             Some("Editor".to_owned())
         );
+        drop(event_sender);
+    }
+
+    #[test]
+    fn result_navigation_and_execution_are_ignored_while_settings_are_open() {
+        let (execute_sender, mut execute_receiver) = mpsc::unbounded_channel();
+        let (query_sender, _) = mpsc::unbounded_channel();
+        let (event_sender, event_receiver) = broadcast::channel(4);
+        let mut state = LauncherState::new(
+            query_sender,
+            execute_sender,
+            SearchEventSource::new(event_receiver),
+            UiCommandSource::new(mpsc::unbounded_channel().1),
+            mpsc::unbounded_channel().0,
+            8,
+            false,
+            ThemeName::Dark,
+        );
+        state.results = vec![
+            ScoredMatch::new(
+                AppEntry::new("First", "first.exe", AppSource::StartMenu),
+                20,
+                Vec::new(),
+            ),
+            ScoredMatch::new(
+                AppEntry::new("Second", "second.exe", AppSource::Path),
+                10,
+                Vec::new(),
+            ),
+        ];
+        state.selected_index = 1;
+        state.settings_open = true;
+
+        let _task = state.update(Message::SelectionUp);
+        assert_eq!(state.selected_index, 1);
+        let _task = state.update(Message::SelectionDown);
+        assert_eq!(state.selected_index, 1);
+        let _task = state.update(Message::ExecuteSelected);
+        let _task = state.update(Message::ExecuteResult(0));
+
+        assert!(state.is_visible);
+        assert_eq!(state.selected_index, 1);
+        assert!(execute_receiver.try_recv().is_err());
         drop(event_sender);
     }
 
