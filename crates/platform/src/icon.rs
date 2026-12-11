@@ -90,6 +90,19 @@ fn insert_cache(key: CacheKey, image: Image) {
     }
 }
 
+#[cfg(any(windows, test))]
+fn normalize_bgra_to_rgba(bgra: &mut [u8]) {
+    let pixels = bgra.as_chunks_mut::<4>().0;
+    let alpha_missing = pixels.iter().all(|pixel| pixel[3] == 0);
+
+    for pixel in pixels {
+        pixel.swap(0, 2);
+        if alpha_missing {
+            pixel[3] = 255;
+        }
+    }
+}
+
 #[cfg(windows)]
 fn extract_icon(path: &Path) -> atalho_core::Result<Image> {
     windows_icon::extract(path).map_err(|error| {
@@ -107,7 +120,7 @@ fn extract_icon(_path: &Path) -> Image {
 
 #[cfg(windows)]
 mod windows_icon {
-    use super::ICON_SIZE;
+    use super::{ICON_SIZE, normalize_bgra_to_rgba};
     use atalho_core::Image;
     use std::mem::size_of;
     use std::os::windows::ffi::OsStrExt;
@@ -231,12 +244,7 @@ mod windows_icon {
         if copied == 0 {
             return Err(windows::core::Error::from_win32());
         }
-        for pixel in bgra.as_chunks_mut::<4>().0 {
-            pixel.swap(0, 2);
-            if pixel[3] == 0 {
-                pixel[3] = 255;
-            }
-        }
+        normalize_bgra_to_rgba(&mut bgra);
         Ok(Image {
             width: u32::try_from(ICON_SIZE).unwrap_or(16),
             height: u32::try_from(ICON_SIZE).unwrap_or(16),
@@ -261,6 +269,24 @@ mod tests {
             NEXT_ID.fetch_add(1, Ordering::Relaxed),
             label
         ))
+    }
+
+    #[test]
+    fn normalizing_bgra_preserves_transparent_pixels_when_alpha_is_present() {
+        let mut pixels = [30, 20, 10, 0, 60, 50, 40, 128];
+
+        normalize_bgra_to_rgba(&mut pixels);
+
+        assert_eq!(pixels, [10, 20, 30, 0, 40, 50, 60, 128]);
+    }
+
+    #[test]
+    fn normalizing_bgra_makes_bitmap_opaque_when_all_alpha_is_zero() {
+        let mut pixels = [30, 20, 10, 0, 60, 50, 40, 0];
+
+        normalize_bgra_to_rgba(&mut pixels);
+
+        assert_eq!(pixels, [10, 20, 30, 255, 40, 50, 60, 255]);
     }
 
     #[tokio::test]
