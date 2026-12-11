@@ -41,8 +41,8 @@ struct MatchScratch {
     char_indices: Vec<usize>,
     normalized_to_original: Vec<usize>,
     chars_target: Vec<char>,
-    chars_query: Vec<char>,
     chars_query_normalized: Vec<char>,
+    query_normalized_to_original: Vec<char>,
     chars_orig: Vec<char>,
     match_positions: Vec<usize>,
 }
@@ -53,8 +53,8 @@ impl MatchScratch {
             char_indices: Vec::new(),
             normalized_to_original: Vec::new(),
             chars_target: Vec::new(),
-            chars_query: Vec::new(),
             chars_query_normalized: Vec::new(),
+            query_normalized_to_original: Vec::new(),
             chars_orig: Vec::new(),
             match_positions: Vec::new(),
         }
@@ -64,8 +64,8 @@ impl MatchScratch {
         self.char_indices.clear();
         self.normalized_to_original.clear();
         self.chars_target.clear();
-        self.chars_query.clear();
         self.chars_query_normalized.clear();
+        self.query_normalized_to_original.clear();
         self.chars_orig.clear();
         self.match_positions.clear();
     }
@@ -125,11 +125,21 @@ impl FuzzyMatcher {
             return Some((0, Vec::new()));
         }
 
+        if normalized_query.is_empty() {
+            return score_literal_query(query, candidate_name);
+        }
+
         SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
             scratch.clear();
 
-            scratch.chars_query.extend(query.chars());
+            for original_char in query.chars() {
+                if !original_char.is_ascii_punctuation() {
+                    for _ in original_char.to_lowercase() {
+                        scratch.query_normalized_to_original.push(original_char);
+                    }
+                }
+            }
             scratch
                 .chars_query_normalized
                 .extend(normalized_query.chars());
@@ -138,7 +148,7 @@ impl FuzzyMatcher {
             let query_len = scratch.chars_query_normalized.len();
             let target_len = scratch.chars_target.len();
 
-            if query_len > target_len {
+            if query_len > target_len || query_len != scratch.query_normalized_to_original.len() {
                 return None;
             }
 
@@ -214,8 +224,7 @@ impl FuzzyMatcher {
                 // 4. Exact case match bonus
                 if original_idx < orig_len && pos_in_query < query_len {
                     let orig_char = scratch.chars_orig[original_idx];
-                    let q_raw_char =
-                        scratch.chars_query[pos_in_query.min(scratch.chars_query.len() - 1)];
+                    let q_raw_char = scratch.query_normalized_to_original[pos_in_query];
                     if orig_char == q_raw_char {
                         score += BONUS_CASE_EXACT;
                     }
@@ -235,6 +244,27 @@ impl FuzzyMatcher {
             Some((score, positions))
         })
     }
+}
+
+#[allow(clippy::cast_possible_wrap)]
+fn score_literal_query(query: &str, candidate_name: &str) -> Option<(i64, Vec<usize>)> {
+    let query_chars: Vec<_> = query.chars().collect();
+    let candidate_chars: Vec<_> = candidate_name.chars().collect();
+    let match_start = candidate_chars
+        .windows(query_chars.len())
+        .position(|window| window == query_chars)?;
+    let match_end = match_start + query_chars.len() - 1;
+    let mut score = (query_chars.len() as i64 - 1) * BONUS_CONSECUTIVE;
+    score -= (match_start as i64) * PENALTY_UNMATCHED_GAP;
+    score -= ((candidate_chars.len() - match_end - 1) as i64) * PENALTY_UNMATCHED_GAP;
+    if match_start == 0 {
+        score += BONUS_START_OF_STRING;
+    } else if is_word_boundary(&candidate_chars, match_start) {
+        score += BONUS_WORD_BOUNDARY;
+    }
+    score += query_chars.len() as i64 * BONUS_CASE_EXACT;
+
+    Some((score, (match_start..=match_end).collect()))
 }
 
 /// Checks if character at `idx` in `chars` is located on a word boundary.
@@ -432,6 +462,62 @@ mod tests {
         let result = FuzzyMatcher::score_candidate("j", "Node.js", "nodejs");
 
         assert_eq!(result, Some((5, vec![5])));
+    }
+
+    #[test]
+    fn punctuation_only_queries_match_literal_substrings_only() {
+        let entries = vec![
+            make_app("Node.js"),
+            make_app("File.txt"),
+            make_app("No punctuation"),
+            make_app("A---B"),
+        ];
+        let matcher = FuzzyMatcher::new();
+
+        let dot_results = matcher.search(".", &entries);
+        assert_eq!(
+            dot_results
+                .iter()
+                .map(|result| result.entry.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Node.js", "File.txt"]
+        );
+        assert_eq!(
+            FuzzyMatcher::score_candidate("---", "A---B", "ab"),
+            Some((36, vec![1, 2, 3]))
+        );
+        assert_eq!(FuzzyMatcher::score_candidate("---", "A--B", "ab"), None);
+    }
+
+    #[test]
+    fn mixed_punctuation_query_keeps_case_bonus_aligned() {
+        let uppercase_match = FuzzyMatcher::score_candidate("C-H", "CHrome", "chrome")
+            .expect("uppercase letters should match");
+        let lowercase_match = FuzzyMatcher::score_candidate("C-H", "Chrome", "chrome")
+            .expect("lowercase letters should match");
+
+        assert_eq!(uppercase_match.1, [0, 1]);
+        assert_eq!(lowercase_match.1, [0, 1]);
+        assert!(uppercase_match.0 > lowercase_match.0);
+    }
+
+    #[test]
+    fn punctuation_only_parallel_search_matches_sequential_search() {
+        let entries = vec![
+            make_app("Node.js"),
+            make_app("File.txt"),
+            make_app("No punctuation"),
+            make_app("A---B"),
+        ];
+        let matcher = FuzzyMatcher::new();
+        let sequential = matcher.search("---", &entries);
+        let parallel = parallel_search(&entries, "---", 2);
+
+        assert_eq!(sequential.len(), 1);
+        assert_eq!(sequential[0].entry.name, "A---B");
+        assert_eq!(sequential[0].entry.name, parallel[0].entry.name);
+        assert_eq!(sequential[0].score, parallel[0].score);
+        assert_eq!(sequential[0].match_positions, parallel[0].match_positions);
     }
 
     #[test]
