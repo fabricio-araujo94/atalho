@@ -7,8 +7,7 @@
 
 use app::search::SearchService;
 use atalho_core::{
-    AppConfig, AppSource, Config, Executor, GlobalHotkey, History, HotkeyModifiers, KeyCode,
-    Matcher, Persistence,
+    AppConfig, AppSource, Config, Executor, History, HotkeyModifiers, KeyCode, Matcher, Persistence,
 };
 use executor::SystemExecutor;
 use indexer::DefaultIndexer;
@@ -69,9 +68,7 @@ fn main() -> atalho_core::Result<()> {
         )
         .with_history(Arc::clone(&history)),
     );
-    let executor = Arc::new(
-        SystemExecutor::with_platform(platform.clone()).with_history(Arc::clone(&history)),
-    );
+    let executor = Arc::new(SystemExecutor::new().with_history(Arc::clone(&history)));
     runtime.block_on(search_service.initialize())?;
 
     let (query_sender, mut query_receiver) = mpsc::unbounded_channel();
@@ -125,7 +122,6 @@ fn main() -> atalho_core::Result<()> {
         app_persistence,
         history,
         config_store,
-        platform,
         instance,
         tray,
         tray_event_bridge,
@@ -144,7 +140,6 @@ struct ShutdownContext {
     app_persistence: Arc<dyn Persistence>,
     history: Arc<dyn History>,
     config_store: Arc<dyn Config>,
-    platform: PlatformManager,
     instance: SingleInstanceGuard,
     tray: TrayController,
     tray_event_bridge: JoinHandle<()>,
@@ -163,7 +158,6 @@ fn shutdown(context: ShutdownContext) {
         app_persistence,
         history,
         config_store,
-        mut platform,
         mut instance,
         mut tray,
         tray_event_bridge,
@@ -205,9 +199,6 @@ fn shutdown(context: ShutdownContext) {
             }
         }
         Err(error) => error!("Could not load launcher configuration for shutdown save: {error}"),
-    }
-    if let Err(error) = platform.unregister_all() {
-        error!("Could not unregister launcher hotkeys: {error}");
     }
     if let Err(error) = instance.stop_listening() {
         error!("Could not stop the single-instance listener: {error}");

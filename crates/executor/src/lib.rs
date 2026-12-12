@@ -1,14 +1,12 @@
 //! Asynchronous application execution with platform-specific process launching.
 
 use atalho_core::{AppEntry, AppError, CommandEntry, Executor, History, Result};
-use platform::PlatformManager;
 #[cfg(windows)]
 use std::path::Path;
 use std::sync::Arc;
 
 /// Default executor for the current platform.
 pub struct SystemExecutor {
-    platform: PlatformManager,
     history: Option<Arc<dyn History>>,
 }
 
@@ -16,7 +14,6 @@ impl std::fmt::Debug for SystemExecutor {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("SystemExecutor")
-            .field("platform", &self.platform)
             .field("records_history", &self.history.is_some())
             .finish()
     }
@@ -26,19 +23,7 @@ impl SystemExecutor {
     /// Creates a new executor for the current platform.
     #[must_use]
     pub const fn new() -> Self {
-        Self {
-            platform: PlatformManager::new(),
-            history: None,
-        }
-    }
-
-    /// Creates an executor using the supplied platform facade.
-    #[must_use]
-    pub const fn with_platform(platform: PlatformManager) -> Self {
-        Self {
-            platform,
-            history: None,
-        }
+        Self { history: None }
     }
 
     /// Enables fire-and-forget launch history recording.
