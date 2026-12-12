@@ -208,7 +208,12 @@ impl FilePersistence {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
             Err(error) => return Err(path_error(&path, error)),
         };
-        if count >= HISTORY_ROTATE_ENTRIES {
+        let rotated_history = count >= HISTORY_ROTATE_ENTRIES;
+        if rotated_history {
+            *self
+                .history_frequency
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             let rotated = self.file_path(ROTATED_HISTORY_FILE);
             match tokio::fs::remove_file(&rotated).await {
                 Ok(()) => {}
@@ -819,6 +824,60 @@ mod tests {
             History::recent(&persistence, 1).await.ok(),
             Some(vec![current])
         );
+        let _ = tokio::fs::remove_dir_all(directory).await;
+    }
+
+    #[tokio::test]
+    async fn history_rotation_invalidates_frequency_cache_after_discarding_old_file() {
+        let directory = test_directory();
+        let persistence = FilePersistence::from_dir(&directory);
+        let discarded = Uuid::new_v4();
+        let active = Uuid::new_v4();
+        let newest = Uuid::new_v4();
+        let active_path = directory.join(HISTORY_FILE);
+        let rotated_path = directory.join(ROTATED_HISTORY_FILE);
+        let record_size = HISTORY_RECORD_SIZE;
+        let active_record_count = usize::try_from(HISTORY_ROTATE_ENTRIES).unwrap_or(usize::MAX);
+        let mut active_contents = vec![0_u8; record_size * active_record_count];
+        for record in active_contents.chunks_exact_mut(record_size) {
+            record[8..].copy_from_slice(active.as_bytes());
+        }
+        let mut rotated_contents = vec![0_u8; record_size * 2];
+        for record in rotated_contents.chunks_exact_mut(record_size) {
+            record[8..].copy_from_slice(discarded.as_bytes());
+        }
+
+        assert!(tokio::fs::create_dir_all(&directory).await.is_ok());
+        assert!(
+            tokio::fs::write(&active_path, active_contents)
+                .await
+                .is_ok()
+        );
+        assert!(
+            tokio::fs::write(&rotated_path, rotated_contents)
+                .await
+                .is_ok()
+        );
+        let initial_frequency = History::frequency(&persistence)
+            .await
+            .expect("initial history frequencies should load");
+        assert_eq!(initial_frequency.get(&discarded), Some(&2));
+        assert_eq!(
+            initial_frequency.get(&active),
+            Some(&u32::try_from(HISTORY_ROTATE_ENTRIES).unwrap_or(u32::MAX))
+        );
+
+        assert!(History::record(&persistence, newest).await.is_ok());
+        let updated_frequency = History::frequency(&persistence)
+            .await
+            .expect("frequencies should be rebuilt after rotation");
+
+        assert!(!updated_frequency.contains_key(&discarded));
+        assert_eq!(
+            updated_frequency.get(&active),
+            Some(&u32::try_from(HISTORY_ROTATE_ENTRIES).unwrap_or(u32::MAX))
+        );
+        assert_eq!(updated_frequency.get(&newest), Some(&1));
         let _ = tokio::fs::remove_dir_all(directory).await;
     }
 
