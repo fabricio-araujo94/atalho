@@ -1,6 +1,6 @@
 # Launcher lifecycle
 
-The process acquires `Global\Atalho.SingleInstance` before starting
+The process acquires `Local\Atalho.SingleInstance` before starting
 the UI or tray. A second process signals the primary instance through the
 named show event and exits. The primary instance creates the tray notification
 icon and runs its Win32 message pump on a dedicated thread; tray actions are
