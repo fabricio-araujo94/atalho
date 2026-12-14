@@ -121,7 +121,6 @@ fn main() -> atalho_core::Result<()> {
         auto_start_worker,
         app_persistence,
         history,
-        config_store,
         instance,
         tray,
         tray_event_bridge,
@@ -139,7 +138,6 @@ struct ShutdownContext {
     auto_start_worker: tokio::task::JoinHandle<()>,
     app_persistence: Arc<dyn Persistence>,
     history: Arc<dyn History>,
-    config_store: Arc<dyn Config>,
     instance: SingleInstanceGuard,
     tray: TrayController,
     tray_event_bridge: JoinHandle<()>,
@@ -157,7 +155,6 @@ fn shutdown(context: ShutdownContext) {
         auto_start_worker,
         app_persistence,
         history,
-        config_store,
         mut instance,
         mut tray,
         tray_event_bridge,
@@ -192,14 +189,6 @@ fn shutdown(context: ShutdownContext) {
             error!("Could not flush launch history: {error}");
         }
     });
-    match config_store.load() {
-        Ok(final_config) => {
-            if let Err(error) = config_store.save(&final_config) {
-                error!("Could not save launcher configuration: {error}");
-            }
-        }
-        Err(error) => error!("Could not load launcher configuration for shutdown save: {error}"),
-    }
     if let Err(error) = instance.stop_listening() {
         error!("Could not stop the single-instance listener: {error}");
     }
