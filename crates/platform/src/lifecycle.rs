@@ -17,6 +17,23 @@ pub enum TrayEvent {
     Quit,
 }
 
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MessagePumpAction {
+    Dispatch,
+    Quit,
+    Error,
+}
+
+#[cfg(any(windows, test))]
+const fn message_pump_action(result: i32) -> MessagePumpAction {
+    match result {
+        -1 => MessagePumpAction::Error,
+        0 => MessagePumpAction::Quit,
+        _ => MessagePumpAction::Dispatch,
+    }
+}
+
 #[cfg(windows)]
 mod windows_impl {
     use super::{AppError, Result, TrayEvent, mpsc};
@@ -329,12 +346,9 @@ mod windows_impl {
             let mut hotkey = WindowsGlobalHotkey::new();
             if let Err(error) = hotkey.register(hotkey_modifiers, hotkey_key) {
                 let _ = DestroyWindow(window);
-                let _ = ready.send(Err(AppError::platform_failed(format!(
-                    "Register Alt+Space launcher hotkey: {error}"
-                ))));
-                return Err(AppError::platform_failed(
-                    "Could not register Alt+Space launcher hotkey",
-                ));
+                let message = format!("Could not register configured global hotkey: {error}");
+                let _ = ready.send(Err(AppError::platform_failed(message.clone())));
+                return Err(AppError::platform_failed(message));
             }
             let mut data = NOTIFYICONDATAW {
                 cbSize: u32::try_from(size_of::<NOTIFYICONDATAW>()).unwrap_or(u32::MAX),
@@ -359,8 +373,49 @@ mod windows_impl {
                 ));
             }
             let _ = ready.send(Ok((thread_id, window.0 as isize)));
+            let message_loop_result = run_message_loop(&hotkey_sender);
+            let removed = Shell_NotifyIconW(NIM_DELETE, &raw const data).as_bool();
+            let destroyed = DestroyWindow(window);
+            if let Err(error) = message_loop_result {
+                if !removed {
+                    tracing::error!(
+                        "Shell_NotifyIconW could not remove tray icon after GetMessageW failed"
+                    );
+                }
+                if let Err(cleanup_error) = destroyed {
+                    tracing::error!(
+                        "DestroyWindow failed after GetMessageW error: {cleanup_error}"
+                    );
+                }
+                return Err(error);
+            }
+            if !removed {
+                return Err(AppError::platform_failed(
+                    "Shell_NotifyIconW could not remove the launcher tray icon",
+                ));
+            }
+            destroyed.map_err(|error| {
+                AppError::platform_failed(format!("Destroy tray message window: {error}"))
+            })?;
+        }
+        Ok(())
+    }
+
+    fn run_message_loop(hotkey_sender: &Sender<TrayEvent>) -> Result<()> {
+        unsafe {
             let mut message = MSG::default();
-            while GetMessageW(&raw mut message, None, 0, 0).as_bool() {
+            loop {
+                let result = GetMessageW(&raw mut message, None, 0, 0);
+                match super::message_pump_action(result.0) {
+                    super::MessagePumpAction::Error => {
+                        return Err(AppError::platform_failed(format!(
+                            "GetMessageW failed: {}",
+                            windows::core::Error::from_win32()
+                        )));
+                    }
+                    super::MessagePumpAction::Quit => return Ok(()),
+                    super::MessagePumpAction::Dispatch => {}
+                }
                 if message.message == WM_HOTKEY
                     && message.wParam.0
                         == usize::try_from(WindowsGlobalHotkey::DEFAULT_HOTKEY_ID)
@@ -372,18 +427,7 @@ mod windows_impl {
                 let _ = TranslateMessage(&raw const message);
                 DispatchMessageW(&raw const message);
             }
-            let removed = Shell_NotifyIconW(NIM_DELETE, &raw const data).as_bool();
-            let destroyed = DestroyWindow(window);
-            if !removed {
-                return Err(AppError::platform_failed(
-                    "Shell_NotifyIconW could not remove the launcher tray icon",
-                ));
-            }
-            destroyed.map_err(|error| {
-                AppError::platform_failed(format!("Destroy tray message window: {error}"))
-            })?;
         }
-        Ok(())
     }
 
     struct TrayContext {
@@ -635,3 +679,15 @@ mod windows_impl {
 }
 
 pub use windows_impl::{SingleInstanceGuard, TrayController, set_auto_start};
+
+#[cfg(test)]
+mod tests {
+    use super::{MessagePumpAction, message_pump_action};
+
+    #[test]
+    fn message_pump_distinguishes_error_quit_and_dispatch() {
+        assert_eq!(message_pump_action(-1), MessagePumpAction::Error);
+        assert_eq!(message_pump_action(0), MessagePumpAction::Quit);
+        assert_eq!(message_pump_action(1), MessagePumpAction::Dispatch);
+    }
+}
