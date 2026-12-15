@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="background" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#6554f5" />
+      <stop offset="1" stop-color="#12b8cf" />
+    </linearGradient>
+  </defs>
+  <rect width="256" height="256" rx="48" fill="url(#background)" />
+  <path
+    fill="#fff"
+    fill-rule="evenodd"
+    d="M128 40 222 216h-41l-53-104-53 104H34L128 40Zm0 75-27 53h54l-27-53Z"
+  />
+</svg>

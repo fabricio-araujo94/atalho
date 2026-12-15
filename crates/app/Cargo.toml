@@ -38,6 +38,9 @@ tokio-util = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
 
+[build-dependencies]
+winres = "0.1"
+
 [dev-dependencies]
 async-trait = { workspace = true }
 atalho-core = { workspace = true }

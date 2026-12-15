@@ -13,6 +13,8 @@
     <MajorUpgrade DowngradeErrorMessage="A newer version of Atalho is already installed." />
     <MediaTemplate EmbedCab="yes" />
     <Property Id="ARPPRODUCTNAME" Value="Atalho" />
+    <Property Id="ARPPRODUCTICON" Value="AtalhoIcon" />
+    <Icon Id="AtalhoIcon" SourceFile="assets/atalho.ico" />
     <Directory Id="TARGETDIR" Name="SourceDir">
       <Directory Id="$(var.PlatformProgramFilesFolder)">
         <Directory Id="INSTALLDIR" Name="Atalho" />
@@ -52,7 +54,8 @@
                      Name="Installed" Type="integer" Value="1" KeyPath="yes" />
       <Shortcut Id="LauncherStartMenuShortcut" Name="Atalho"
                 Target="[INSTALLDIR]Atalho.exe"
-                WorkingDirectory="INSTALLDIR" Advertise="no" />
+                WorkingDirectory="INSTALLDIR" Advertise="no"
+                Icon="AtalhoIcon" IconIndex="0" />
       <RemoveFolder Id="RemoveStartMenuFolder" On="uninstall" />
     </Component>
 
@@ -61,7 +64,8 @@
                      Name="AutoStartShortcut" Type="integer" Value="1" KeyPath="yes" />
       <Shortcut Id="LauncherAutoStartShortcut" Name="Atalho"
                 Target="[INSTALLDIR]Atalho.exe"
-                WorkingDirectory="INSTALLDIR" Advertise="no" />
+                WorkingDirectory="INSTALLDIR" Advertise="no"
+                Icon="AtalhoIcon" IconIndex="0" />
     </Component>
   </Fragment>
 </Wix>
