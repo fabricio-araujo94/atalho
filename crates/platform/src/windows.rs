@@ -18,9 +18,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, GWL_EXSTYLE, GWL_STYLE, GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST,
-    SET_WINDOW_POS_FLAGS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SetForegroundWindow, SetWindowPos, WINDOW_LONG_PTR_INDEX, WS_CAPTION, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    SET_WINDOW_POS_FLAGS, SHOW_WINDOW_CMD, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow,
+    WINDOW_LONG_PTR_INDEX, WS_CAPTION, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
 #[cfg(target_pointer_width = "64")]
@@ -122,6 +123,13 @@ unsafe fn raw_set_foreground_window(hwnd: HWND) -> BOOL {
 unsafe fn raw_bring_window_to_top(hwnd: HWND) -> windows::core::Result<()> {
     // SAFETY: Calling Win32 BringWindowToTop.
     unsafe { BringWindowToTop(hwnd) }
+}
+
+/// Raw Win32 call to `ShowWindow` with a supplied show command.
+// SAFETY: Applies the requested show state to the supplied window handle.
+unsafe fn raw_show_window(hwnd: HWND, command: SHOW_WINDOW_CMD) -> BOOL {
+    // SAFETY: Calling ShowWindow for the target HWND.
+    unsafe { ShowWindow(hwnd, command) }
 }
 
 /// Raw Win32 call to `SetFocus`.
@@ -648,6 +656,12 @@ impl WindowsForegroundManager {
 impl ForegroundManager for WindowsForegroundManager {
     fn bring_to_front(&self, hwnd: Hwnd) -> Result<()> {
         let target_hwnd = HWND(hwnd as *mut std::ffi::c_void);
+
+        // Restore the launcher if it was minimized before attempting activation.
+        // SAFETY: SW_RESTORE restores the supplied launcher window.
+        unsafe {
+            let _ = raw_show_window(target_hwnd, SW_RESTORE);
+        }
 
         // Architectural Directive 2:
         // Use the standard Alt-key press trick to bypass Windows foreground-lock restrictions.

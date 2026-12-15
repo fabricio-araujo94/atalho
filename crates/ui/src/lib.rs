@@ -3,6 +3,8 @@
 pub mod style;
 
 use atalho_core::{AppEntry, ScoredMatch, SearchEvent, SearchRequest, ThemeName};
+#[cfg(windows)]
+use atalho_core::{ForegroundManager, WindowHelper};
 use iced::futures::SinkExt;
 use iced::keyboard::{self, Key, Modifiers};
 use iced::widget::{button, checkbox, column, container, row, scrollable, text, text_input};
@@ -98,6 +100,8 @@ pub enum Message {
     ClearQuery,
     /// Apply the available monitor width to the launcher window.
     MonitorSizeReceived(window::Id, Option<iced::Size>),
+    /// Apply native window configuration after the Iced window is created.
+    NativeWindowReady(u64),
     /// Select a result row by index.
     SelectResult(usize),
     /// Execute a result by index.
@@ -163,6 +167,8 @@ pub struct LauncherState {
     auto_start_sender: mpsc::UnboundedSender<bool>,
     ui_commands: UiCommandSource,
     search_events: SearchEventSource,
+    #[cfg(windows)]
+    native_hwnd: Option<atalho_core::Hwnd>,
 }
 
 impl LauncherState {
@@ -205,6 +211,8 @@ impl LauncherState {
             auto_start_sender,
             ui_commands,
             search_events,
+            #[cfg(windows)]
+            native_hwnd: None,
         }
     }
 
@@ -292,6 +300,30 @@ impl LauncherState {
             Message::MonitorSizeReceived(_, None) => {
                 eprintln!("Unable to adapt launcher width: monitor dimensions are unavailable.");
             }
+            Message::NativeWindowReady(raw_id) => {
+                #[cfg(windows)]
+                {
+                    match isize::try_from(raw_id) {
+                        Ok(hwnd) => {
+                            self.native_hwnd = Some(hwnd);
+                            let mut helper = platform::WindowsWindowHelper::new();
+                            if let Err(error) = helper.set_borderless(hwnd) {
+                                let message =
+                                    format!("Could not configure launcher window: {error}");
+                                eprintln!("{message}");
+                                self.search_error = Some(message);
+                            }
+                        }
+                        Err(error) => {
+                            let message = format!("Invalid native launcher window handle: {error}");
+                            eprintln!("{message}");
+                            self.search_error = Some(message);
+                        }
+                    }
+                }
+                #[cfg(not(windows))]
+                let _ = raw_id;
+            }
             Message::IconLoaded(path, image) => {
                 self.loading_icons.remove(&path);
                 if let Some(image) = image {
@@ -330,6 +362,8 @@ impl LauncherState {
             Message::OpenSettings => {
                 self.settings_open = true;
                 self.is_visible = true;
+                #[cfg(windows)]
+                self.activate_native_window();
                 let size = iced::Size::new(self.window_width, self.window_height());
                 return window::latest().then(move |id| {
                     id.map_or_else(Task::none, |id| {
@@ -370,6 +404,10 @@ impl LauncherState {
     fn toggle_visibility(&mut self) -> Task<Message> {
         self.is_visible = !self.is_visible;
         let minimized = !self.is_visible;
+        if !minimized {
+            #[cfg(windows)]
+            self.activate_native_window();
+        }
         window::latest().then(move |id| {
             id.map_or_else(Task::none, |id| {
                 if minimized {
@@ -385,6 +423,8 @@ impl LauncherState {
         match command {
             UiCommand::Show => {
                 self.is_visible = true;
+                #[cfg(windows)]
+                self.activate_native_window();
                 window::latest().then(|id| {
                     id.map_or_else(Task::none, |id| {
                         Task::batch([window::minimize(id, false), window::gain_focus(id)])
@@ -395,6 +435,17 @@ impl LauncherState {
             UiCommand::OpenSettings => self.update(Message::OpenSettings),
             UiCommand::Quit => self.update(Message::Quit),
             UiCommand::AutoStartState(enabled) => self.update(Message::AutoStartState(enabled)),
+        }
+    }
+
+    #[cfg(windows)]
+    fn activate_native_window(&mut self) {
+        if let Some(hwnd) = self.native_hwnd
+            && let Err(error) = platform::WindowsForegroundManager::new().bring_to_front(hwnd)
+        {
+            let message = format!("Could not activate launcher window: {error}");
+            eprintln!("{message}");
+            self.search_error = Some(message);
         }
     }
 
@@ -545,8 +596,11 @@ fn responsive_window_task() -> Task<Message> {
                 Task::none()
             },
             |id| {
-                window::monitor_size(id)
-                    .map(move |monitor_size| Message::MonitorSizeReceived(id, monitor_size))
+                Task::batch([
+                    window::monitor_size(id)
+                        .map(move |monitor_size| Message::MonitorSizeReceived(id, monitor_size)),
+                    window::raw_id::<Message>(id).map(Message::NativeWindowReady),
+                ])
             },
         )
     })
