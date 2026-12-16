@@ -341,7 +341,7 @@ const fn combine_hotkey_modifiers(
 // ============================================================================
 
 /// Windows global hotkey manager leveraging `RegisterHotKey` and `UnregisterHotKey`.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default)]
 pub struct WindowsGlobalHotkey {
     registered_ids: Vec<HotkeyId>,
 }

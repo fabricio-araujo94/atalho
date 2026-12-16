@@ -87,7 +87,7 @@ pub fn centered_window_origin(window_size: (f32, f32), monitor_size: (f32, f32))
 }
 
 /// Platform abstraction service providing OS-level capabilities.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default)]
 pub struct PlatformManager {
     #[cfg(windows)]
     hotkey: WindowsGlobalHotkey,
