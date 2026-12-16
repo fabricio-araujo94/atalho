@@ -69,6 +69,7 @@ fn main() -> atalho_core::Result<()> {
         .with_history(Arc::clone(&history)),
     );
     let executor = Arc::new(SystemExecutor::new().with_history(Arc::clone(&history)));
+    let search_events = search_service.subscribe();
     runtime.block_on(search_service.initialize())?;
 
     let (query_sender, mut query_receiver) = mpsc::unbounded_channel();
@@ -102,7 +103,7 @@ fn main() -> atalho_core::Result<()> {
     let ui_result = ui::run(
         query_sender,
         execute_sender,
-        search_service.subscribe(),
+        search_events,
         ui_command_receiver,
         auto_start_sender.clone(),
         config.max_results,

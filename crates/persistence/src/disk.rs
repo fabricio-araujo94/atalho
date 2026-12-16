@@ -3,8 +3,11 @@
 use atalho_core::{
     AppConfig, AppEntry, AppError, CacheMetadata, Config, History, IndexCache, Persistence, Result,
 };
+use bincode::Options;
+use serde::de::{SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 #[cfg(any(test, feature = "test-utils"))]
@@ -17,11 +20,133 @@ use uuid::Uuid;
 const INDEX_FILE: &str = "index.bin.zst";
 const INDEX_MAGIC: &[u8; 8] = b"ATIDX001";
 const INDEX_HEADER_SIZE: usize = 16;
+const MAX_INDEX_COMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+const MAX_INDEX_UNCOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
+const MAX_INDEX_ENTRY_COUNT: usize = MAX_INDEX_UNCOMPRESSED_BYTES / std::mem::size_of::<AppEntry>();
 const HISTORY_FILE: &str = "history.bin";
 const ROTATED_HISTORY_FILE: &str = "history.1.bin";
 const CONFIG_FILE: &str = "config.toml";
 const HISTORY_ROTATE_ENTRIES: u64 = 10_000;
 const HISTORY_RECORD_SIZE: usize = 24;
+
+struct BoundedApps(Vec<AppEntry>);
+
+impl<'de> Deserialize<'de> for BoundedApps {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct AppsVisitor;
+
+        impl<'de> Visitor<'de> for AppsVisitor {
+            type Value = BoundedApps;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a bounded sequence of application entries")
+            }
+
+            fn visit_seq<A>(self, mut sequence: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let count = sequence.size_hint().unwrap_or(0);
+                if count > MAX_INDEX_ENTRY_COUNT {
+                    return Err(serde::de::Error::custom(
+                        "application entry count exceeds the limit",
+                    ));
+                }
+                let mut entries = Vec::with_capacity(count);
+                while let Some(entry) = sequence.next_element::<PersistedAppEntry>()? {
+                    if entries.len() == MAX_INDEX_ENTRY_COUNT {
+                        return Err(serde::de::Error::custom(
+                            "application entry count exceeds the limit",
+                        ));
+                    }
+                    entries.push(entry.into());
+                }
+                Ok(BoundedApps(entries))
+            }
+        }
+
+        deserializer.deserialize_seq(AppsVisitor)
+    }
+}
+
+#[derive(Deserialize)]
+struct PersistedAppEntry {
+    id: uuid::Uuid,
+    name: String,
+    normalized_name: String,
+    executable_path: PathBuf,
+    arguments: Option<String>,
+    icon_path: Option<PathBuf>,
+    source: atalho_core::AppSource,
+    shortcut_path: Option<PathBuf>,
+    requires_admin: bool,
+    description: Option<String>,
+    keywords: BoundedKeywords,
+}
+
+impl From<PersistedAppEntry> for AppEntry {
+    fn from(entry: PersistedAppEntry) -> Self {
+        Self {
+            id: entry.id,
+            name: entry.name,
+            normalized_name: entry.normalized_name,
+            executable_path: entry.executable_path,
+            arguments: entry.arguments,
+            icon_path: entry.icon_path,
+            source: entry.source,
+            shortcut_path: entry.shortcut_path,
+            requires_admin: entry.requires_admin,
+            description: entry.description,
+            keywords: entry.keywords.0,
+        }
+    }
+}
+
+struct BoundedKeywords(Vec<String>);
+
+impl<'de> Deserialize<'de> for BoundedKeywords {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct KeywordsVisitor;
+
+        impl<'de> Visitor<'de> for KeywordsVisitor {
+            type Value = BoundedKeywords;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a bounded sequence of application keywords")
+            }
+
+            fn visit_seq<A>(self, mut sequence: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let count = sequence.size_hint().unwrap_or(0);
+                if count > MAX_INDEX_ENTRY_COUNT {
+                    return Err(serde::de::Error::custom(
+                        "application keyword count exceeds the limit",
+                    ));
+                }
+                let mut keywords = Vec::with_capacity(count);
+                while let Some(keyword) = sequence.next_element()? {
+                    if keywords.len() == MAX_INDEX_ENTRY_COUNT {
+                        return Err(serde::de::Error::custom(
+                            "application keyword count exceeds the limit",
+                        ));
+                    }
+                    keywords.push(keyword);
+                }
+                Ok(BoundedKeywords(keywords))
+            }
+        }
+
+        deserializer.deserialize_seq(KeywordsVisitor)
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 struct HistoryRecord {
@@ -102,10 +227,22 @@ impl FilePersistence {
             let serialized = bincode::serialize(&entries).map_err(|error| {
                 AppError::io_failed(format!("{path_context}: serialize index: {error}"))
             })?;
+            if serialized.len() > MAX_INDEX_UNCOMPRESSED_BYTES {
+                return Err(invalid_index_data(
+                    Path::new(&path_context),
+                    "serialized index exceeds the 256 MiB limit",
+                ));
+            }
             let compressed =
                 zstd::stream::encode_all(serialized.as_slice(), 0).map_err(|error| {
                     AppError::io_failed(format!("{path_context}: compress index: {error}"))
                 })?;
+            if compressed.len() > MAX_INDEX_COMPRESSED_BYTES {
+                return Err(invalid_index_data(
+                    Path::new(&path_context),
+                    "compressed index exceeds the 64 MiB limit",
+                ));
+            }
             let count = u64::try_from(entries.len()).map_err(|error| {
                 AppError::io_failed(format!("{path_context}: index entry count: {error}"))
             })?;
@@ -124,28 +261,39 @@ impl FilePersistence {
 
     async fn load_index(&self) -> Result<Option<Vec<AppEntry>>> {
         let path = self.file_path(INDEX_FILE);
-        let compressed = match tokio::fs::read(&path).await {
-            Ok(bytes) => bytes,
+        let file = match tokio::fs::File::open(&path).await {
+            Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(path_error(&path, error)),
         };
+        let mut compressed = Vec::new();
+        file.take(u64::try_from(MAX_INDEX_COMPRESSED_BYTES + 1).unwrap_or(u64::MAX))
+            .read_to_end(&mut compressed)
+            .await
+            .map_err(|error| path_error(&path, error))?;
+        if compressed.len() > MAX_INDEX_COMPRESSED_BYTES {
+            return Err(invalid_index_data(
+                &path,
+                "compressed index exceeds the 64 MiB limit",
+            ));
+        }
         let expected_count = if compressed.starts_with(INDEX_MAGIC) {
             if compressed.len() < INDEX_HEADER_SIZE {
-                return Err(AppError::io_failed(format!(
-                    "{}: incomplete index header",
-                    path.display()
-                )));
+                return Err(invalid_index_data(&path, "incomplete index header"));
             }
             let count_bytes: [u8; 8] = compressed[INDEX_MAGIC.len()..INDEX_HEADER_SIZE]
                 .try_into()
-                .map_err(|_| {
-                    AppError::io_failed(format!("{}: invalid index count", path.display()))
-                })?;
-            Some(
-                usize::try_from(u64::from_le_bytes(count_bytes)).map_err(|error| {
-                    AppError::io_failed(format!("{}: invalid index count: {error}", path.display()))
-                })?,
-            )
+                .map_err(|_| invalid_index_data(&path, "invalid index count"))?;
+            let count = usize::try_from(u64::from_le_bytes(count_bytes)).map_err(|error| {
+                invalid_index_data(&path, format!("invalid index count: {error}"))
+            })?;
+            if count > MAX_INDEX_ENTRY_COUNT {
+                return Err(invalid_index_data(
+                    &path,
+                    "index entry count exceeds the limit",
+                ));
+            }
+            Some(count)
         } else {
             None
         };
@@ -155,20 +303,34 @@ impl FilePersistence {
             0
         };
         tokio::task::spawn_blocking(move || {
-            let decompressed =
-                zstd::stream::decode_all(&compressed[payload_start..]).map_err(|error| {
-                    AppError::io_failed(format!("{}: decompress: {error}", path.display()))
-                })?;
-            let entries: Vec<AppEntry> = bincode::deserialize(&decompressed).map_err(|error| {
-                AppError::io_failed(format!("{}: deserialize: {error}", path.display()))
-            })?;
-            if expected_count.is_some_and(|count| count != entries.len()) {
-                return Err(AppError::io_failed(format!(
-                    "{}: index entry count does not match header",
-                    path.display()
-                )));
+            let payload = &compressed[payload_start..];
+            let decompressed = decompress_index(payload, &path, MAX_INDEX_UNCOMPRESSED_BYTES)?;
+            let payload_count = read_payload_entry_count(&decompressed, &path)?;
+            if payload_count > MAX_INDEX_ENTRY_COUNT {
+                return Err(invalid_index_data(
+                    &path,
+                    "index entry count exceeds the limit",
+                ));
             }
-            Ok(Some(entries))
+            if expected_count.is_some_and(|count| count != payload_count) {
+                return Err(invalid_index_data(
+                    &path,
+                    "index entry count does not match header",
+                ));
+            }
+            let entries: BoundedApps = bincode::DefaultOptions::new()
+                .with_fixint_encoding()
+                .allow_trailing_bytes()
+                .with_limit(MAX_INDEX_UNCOMPRESSED_BYTES as u64)
+                .deserialize(&decompressed)
+                .map_err(|error| invalid_index_data(&path, format!("deserialize: {error}")))?;
+            if expected_count.is_some_and(|count| count != entries.0.len()) {
+                return Err(invalid_index_data(
+                    &path,
+                    "index entry count does not match header",
+                ));
+            }
+            Ok(Some(entries.0))
         })
         .await
         .map_err(|error| AppError::io_failed(format!("index decompression task failed: {error}")))?
@@ -291,12 +453,22 @@ impl IndexCache for FilePersistence {
             let has_header = file.read_exact(&mut magic).await.is_ok() && &magic == INDEX_MAGIC;
             let count = if has_header {
                 let mut count_bytes = [0; 8];
-                file.read_exact(&mut count_bytes)
-                    .await
-                    .map_err(|error| path_error(&path, error))?;
-                usize::try_from(u64::from_le_bytes(count_bytes)).map_err(|error| {
-                    AppError::io_failed(format!("{}: invalid index count: {error}", path.display()))
-                })?
+                if let Err(error) = file.read_exact(&mut count_bytes).await {
+                    if error.kind() == std::io::ErrorKind::UnexpectedEof {
+                        return Err(invalid_index_data(&path, "incomplete index header"));
+                    }
+                    return Err(path_error(&path, error));
+                }
+                let count = usize::try_from(u64::from_le_bytes(count_bytes)).map_err(|error| {
+                    invalid_index_data(&path, format!("invalid index count: {error}"))
+                })?;
+                if count > MAX_INDEX_ENTRY_COUNT {
+                    return Err(invalid_index_data(
+                        &path,
+                        "index entry count exceeds the limit",
+                    ));
+                }
+                count
             } else {
                 self.load_index().await?.map_or(0, |entries| entries.len())
             };
@@ -695,6 +867,39 @@ fn path_error(path: &Path, error: std::io::Error) -> AppError {
     ))
 }
 
+fn invalid_index_data(path: &Path, message: impl std::fmt::Display) -> AppError {
+    AppError::from(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!("{}: {message}", path.display()),
+    ))
+}
+
+fn read_payload_entry_count(payload: &[u8], path: &Path) -> Result<usize> {
+    let count_bytes: [u8; 8] = payload
+        .get(..8)
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or_else(|| invalid_index_data(path, "incomplete serialized index"))?;
+    usize::try_from(u64::from_le_bytes(count_bytes))
+        .map_err(|error| invalid_index_data(path, format!("invalid index entry count: {error}")))
+}
+
+fn decompress_index(payload: &[u8], path: &Path, max_size: usize) -> Result<Vec<u8>> {
+    let decompressor = zstd::stream::read::Decoder::new(payload)
+        .map_err(|error| invalid_index_data(path, format!("decompress: {error}")))?;
+    let mut decompressed = Vec::new();
+    decompressor
+        .take(u64::try_from(max_size.saturating_add(1)).unwrap_or(u64::MAX))
+        .read_to_end(&mut decompressed)
+        .map_err(|error| invalid_index_data(path, format!("decompress: {error}")))?;
+    if decompressed.len() > max_size {
+        return Err(invalid_index_data(
+            path,
+            format!("decompressed index exceeds the {max_size} byte limit"),
+        ));
+    }
+    Ok(decompressed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -763,6 +968,142 @@ mod tests {
                 .ok(),
             Some(1)
         );
+        let _ = tokio::fs::remove_dir_all(directory).await;
+    }
+
+    #[tokio::test]
+    async fn index_cache_rejects_legacy_schema_missing_current_fields() {
+        #[derive(serde::Serialize)]
+        struct LegacyAppEntry {
+            id: Uuid,
+            name: String,
+            normalized_name: String,
+            executable_path: PathBuf,
+            arguments: Option<String>,
+            icon_path: Option<PathBuf>,
+            source: AppSource,
+            description: Option<String>,
+            keywords: Vec<String>,
+        }
+
+        let directory = test_directory();
+        let persistence = FilePersistence::from_dir(&directory);
+        let app =
+            AppEntry::new("Editor", "editor.exe", AppSource::Path).with_description("Legacy entry");
+        let legacy = LegacyAppEntry {
+            id: app.id,
+            name: app.name,
+            normalized_name: app.normalized_name,
+            executable_path: app.executable_path,
+            arguments: app.arguments,
+            icon_path: app.icon_path,
+            source: app.source,
+            description: app.description,
+            keywords: app.keywords,
+        };
+        let serialized = bincode::serialize(&vec![legacy]).expect("legacy data should serialize");
+        let compressed = zstd::stream::encode_all(serialized.as_slice(), 0)
+            .expect("legacy data should compress");
+        tokio::fs::create_dir_all(&directory)
+            .await
+            .expect("test directory should be created");
+        tokio::fs::write(directory.join(INDEX_FILE), compressed)
+            .await
+            .expect("legacy data should be written");
+
+        let result = IndexCache::load(&persistence).await;
+        assert!(matches!(
+            result,
+            Err(AppError::IoFailed(error))
+                if error.kind() == std::io::ErrorKind::InvalidData
+        ));
+        let _ = tokio::fs::remove_dir_all(directory).await;
+    }
+
+    #[tokio::test]
+    async fn index_cache_rejects_oversized_compressed_file() {
+        let directory = test_directory();
+        let persistence = FilePersistence::from_dir(&directory);
+        tokio::fs::create_dir_all(&directory)
+            .await
+            .expect("test directory should be created");
+        let file = tokio::fs::File::create(directory.join(INDEX_FILE))
+            .await
+            .expect("index file should be created");
+        file.set_len(u64::try_from(MAX_INDEX_COMPRESSED_BYTES + 1).unwrap_or(u64::MAX))
+            .await
+            .expect("index file should be enlarged");
+
+        let result = IndexCache::load(&persistence).await;
+        assert!(matches!(
+            result,
+            Err(AppError::IoFailed(error))
+                if error.kind() == std::io::ErrorKind::InvalidData
+        ));
+        let _ = tokio::fs::remove_dir_all(directory).await;
+    }
+
+    #[test]
+    fn index_decompression_stops_at_the_configured_limit() {
+        let payload = vec![0_u8; 1024];
+        let compressed =
+            zstd::stream::encode_all(payload.as_slice(), 0).expect("data should compress");
+
+        let result = decompress_index(&compressed, Path::new(INDEX_FILE), 128);
+        assert!(matches!(
+            result,
+            Err(AppError::IoFailed(error))
+                if error.kind() == std::io::ErrorKind::InvalidData
+        ));
+    }
+
+    #[tokio::test]
+    async fn index_cache_rejects_untrusted_legacy_entry_count_before_deserialization() {
+        let directory = test_directory();
+        let persistence = FilePersistence::from_dir(&directory);
+        let serialized_count = u64::MAX.to_le_bytes();
+        let compressed = zstd::stream::encode_all(serialized_count.as_slice(), 0)
+            .expect("count should compress");
+        tokio::fs::create_dir_all(&directory)
+            .await
+            .expect("test directory should be created");
+        tokio::fs::write(directory.join(INDEX_FILE), compressed)
+            .await
+            .expect("index should be written");
+
+        let result = IndexCache::load(&persistence).await;
+        assert!(matches!(
+            result,
+            Err(AppError::IoFailed(error))
+                if error.kind() == std::io::ErrorKind::InvalidData
+        ));
+        let _ = tokio::fs::remove_dir_all(directory).await;
+    }
+
+    #[tokio::test]
+    async fn index_cache_rejects_untrusted_keyword_count_before_deserialization() {
+        let directory = test_directory();
+        let persistence = FilePersistence::from_dir(&directory);
+        let entry = AppEntry::new("Editor", "editor.exe", AppSource::Path);
+        let mut serialized =
+            bincode::serialize(&vec![entry]).expect("application should serialize");
+        let keywords_count_offset = serialized.len() - std::mem::size_of::<u64>();
+        serialized[keywords_count_offset..].copy_from_slice(&u64::MAX.to_le_bytes());
+        let compressed = zstd::stream::encode_all(serialized.as_slice(), 0)
+            .expect("application should compress");
+        tokio::fs::create_dir_all(&directory)
+            .await
+            .expect("test directory should be created");
+        tokio::fs::write(directory.join(INDEX_FILE), compressed)
+            .await
+            .expect("index should be written");
+
+        let result = IndexCache::load(&persistence).await;
+        assert!(matches!(
+            result,
+            Err(AppError::IoFailed(error))
+                if error.kind() == std::io::ErrorKind::InvalidData
+        ));
         let _ = tokio::fs::remove_dir_all(directory).await;
     }
 

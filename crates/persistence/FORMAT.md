@@ -9,9 +9,16 @@ installations.
 The index starts with an eight-byte `ATIDX001` magic value and an unsigned
 little-endian 64-bit entry count. The remaining bytes are a zstd-compressed
 bincode serialization of `Vec<AppEntry>`. Older files without this header are
-read as the original compressed bincode format. Updates are written to a uniquely
-named `index.bin.zst.<uuid>.tmp` file, synced, and renamed into place only after
-the complete index has been written.
+read as the original compressed bincode format when they match the current
+`AppEntry` schema. Since bincode is positional and non-self-describing, legacy
+records missing fields added to `AppEntry` cannot be migrated using
+`#[serde(default)]`; those caches are treated as invalid and rebuilt by
+reindexing. Reads are limited to 64 MiB of compressed data and 256 MiB of
+decompressed data, with an additional bound on entry count to prevent
+untrusted length fields from triggering excessive allocation. Updates larger
+than these limits are rejected. Valid updates are written to a uniquely named
+`index.bin.zst.<uuid>.tmp` file, synced, and renamed into place only after the
+complete index has been written.
 
 ## Launch history: `history.bin`
 

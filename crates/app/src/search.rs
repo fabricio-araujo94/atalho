@@ -143,22 +143,37 @@ impl SearchService {
     /// re-index if the cache is empty or stale.
     ///
     /// # Errors
-    /// Returns an error if loading persistence data fails catastrophically.
+    /// Returns an error if loading persistence data fails for reasons other than
+    /// invalid cached index data.
     pub async fn initialize(&self) -> Result<()> {
         info!("Initializing SearchService application index cache...");
 
-        let cached_apps = match self.persistence.load_apps().await {
-            Ok(apps) => apps,
+        let (cached_apps, invalid_cache) = match self.persistence.load_apps().await {
+            Ok(apps) => (apps, false),
+            Err(error) if is_invalid_cache_data(&error) => {
+                warn!("Persistent application index is invalid; rebuilding: {error}");
+                let _ = self.event_sender.send(SearchEvent::Error(error));
+                (Vec::new(), true)
+            }
             Err(err) => {
                 let _ = self.event_sender.send(SearchEvent::Error(err.clone()));
                 return Err(err);
             }
         };
-        let last_updated = match self.persistence.apps_last_updated().await {
-            Ok(timestamp) => timestamp,
-            Err(err) => {
-                let _ = self.event_sender.send(SearchEvent::Error(err.clone()));
-                return Err(err);
+        let last_updated = if invalid_cache {
+            None
+        } else {
+            match self.persistence.apps_last_updated().await {
+                Ok(timestamp) => timestamp,
+                Err(error) if is_invalid_cache_data(&error) => {
+                    warn!("Persistent application index metadata is invalid; rebuilding: {error}");
+                    let _ = self.event_sender.send(SearchEvent::Error(error));
+                    None
+                }
+                Err(err) => {
+                    let _ = self.event_sender.send(SearchEvent::Error(err.clone()));
+                    return Err(err);
+                }
             }
         };
         let cache_is_stale = last_updated.is_none_or(|updated| {
@@ -457,6 +472,13 @@ impl SearchService {
     }
 }
 
+fn is_invalid_cache_data(error: &AppError) -> bool {
+    matches!(
+        error,
+        AppError::IoFailed(source) if source.kind() == std::io::ErrorKind::InvalidData
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -526,6 +548,45 @@ mod tests {
 
         async fn apps_last_updated(&self) -> Result<Option<std::time::SystemTime>> {
             Ok(Some(std::time::SystemTime::UNIX_EPOCH))
+        }
+
+        async fn record_launch(&self, _entry_id: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct InvalidCachePersistence {
+        apps: Vec<AppEntry>,
+        invalid_load: bool,
+        invalid_metadata: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl Persistence for InvalidCachePersistence {
+        async fn save_apps(&self, _apps: &[AppEntry]) -> Result<()> {
+            Ok(())
+        }
+
+        async fn load_apps(&self) -> Result<Vec<AppEntry>> {
+            if self.invalid_load {
+                Err(AppError::from(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "corrupt application index",
+                )))
+            } else {
+                Ok(self.apps.clone())
+            }
+        }
+
+        async fn apps_last_updated(&self) -> Result<Option<std::time::SystemTime>> {
+            if self.invalid_metadata {
+                Err(AppError::from(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "corrupt application index metadata",
+                )))
+            } else {
+                Ok(Some(std::time::SystemTime::UNIX_EPOCH))
+            }
         }
 
         async fn record_launch(&self, _entry_id: &str) -> Result<()> {
@@ -735,6 +796,79 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(stale_snapshot.as_ref(), std::slice::from_ref(&stale_entry));
+    }
+
+    #[tokio::test]
+    async fn invalid_cached_index_is_nonfatal_and_triggers_reindex() {
+        let fresh_entry = AppEntry::new("Fresh App", "fresh.exe", AppSource::StartMenu);
+        let service = SearchService::new(
+            Arc::new(DummyIndexer {
+                apps: vec![fresh_entry.clone()],
+            }),
+            Arc::new(SimpleMatcher),
+            Arc::new(InvalidCachePersistence {
+                apps: Vec::new(),
+                invalid_load: true,
+                invalid_metadata: false,
+            }),
+        );
+        let mut events = service.subscribe();
+
+        service
+            .initialize()
+            .await
+            .expect("invalid cache data should not abort initialization");
+        wait_for_cache(&service).await;
+
+        assert_eq!(
+            service.cache.read().await.as_ref(),
+            std::slice::from_ref(&fresh_entry)
+        );
+        assert!(matches!(
+            events.try_recv(),
+            Ok(SearchEvent::Error(AppError::IoFailed(error)))
+                if error.kind() == std::io::ErrorKind::InvalidData
+        ));
+    }
+
+    #[tokio::test]
+    async fn invalid_cache_metadata_is_nonfatal_and_triggers_reindex() {
+        let stale_entry = AppEntry::new("Stale App", "stale.exe", AppSource::StartMenu);
+        let fresh_entry = AppEntry::new("Fresh App", "fresh.exe", AppSource::StartMenu);
+        let service = SearchService::new(
+            Arc::new(DummyIndexer {
+                apps: vec![fresh_entry.clone()],
+            }),
+            Arc::new(SimpleMatcher),
+            Arc::new(InvalidCachePersistence {
+                apps: vec![stale_entry],
+                invalid_load: false,
+                invalid_metadata: true,
+            }),
+        );
+        let mut events = service.subscribe();
+
+        service
+            .initialize()
+            .await
+            .expect("invalid cache metadata should not abort initialization");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if service.cache.read().await.as_ref() == [fresh_entry.clone()] {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "background indexing timed out"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(matches!(
+            events.try_recv(),
+            Ok(SearchEvent::Error(AppError::IoFailed(error)))
+                if error.kind() == std::io::ErrorKind::InvalidData
+        ));
     }
 
     #[test]
