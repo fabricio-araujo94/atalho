@@ -397,7 +397,9 @@ impl LauncherState {
             let visible_rows = u16::try_from(self.results.len())
                 .unwrap_or(u16::MAX)
                 .min(style::MAX_VISIBLE_RESULTS);
-            style::RESULT_ROW_HEIGHT.mul_add(f32::from(visible_rows), style::INITIAL_WINDOW_HEIGHT)
+            style::RESULT_ROW_HEIGHT
+                .mul_add(f32::from(visible_rows), style::INITIAL_WINDOW_HEIGHT)
+                .min(style::MAX_WINDOW_HEIGHT)
         }
     }
 
@@ -978,6 +980,13 @@ mod tests {
             false,
             ThemeName::Dark,
         )
+    }
+
+    #[test]
+    fn empty_search_window_fits_search_and_status_controls() {
+        let state = state();
+
+        assert!(state.window_height() >= 104.0);
     }
 
     #[test]

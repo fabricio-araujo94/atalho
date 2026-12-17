@@ -9,7 +9,7 @@ pub const MIN_WINDOW_WIDTH: f32 = 360.0;
 /// Horizontal margin reserved on each side of the launcher.
 pub const WINDOW_SCREEN_MARGIN: f32 = 24.0;
 /// Initial window height in logical pixels.
-pub const INITIAL_WINDOW_HEIGHT: f32 = 64.0;
+pub const INITIAL_WINDOW_HEIGHT: f32 = 108.0;
 /// Maximum launcher height when displaying results.
 pub const MAX_WINDOW_HEIGHT: f32 = 640.0;
 /// Maximum result rows included in the initial response window expansion.
