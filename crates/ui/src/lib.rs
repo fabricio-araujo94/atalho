@@ -776,21 +776,30 @@ fn results_list(state: &LauncherState) -> Element<'_, Message> {
 }
 
 fn settings_view(state: &LauncherState) -> Element<'_, Message> {
-    container(
-        column![
-            row![
-                text(style::SETTINGS_TITLE).size(style::SETTINGS_TITLE_SIZE),
-                iced::widget::Space::new().width(Fill),
-                button(text(style::SETTINGS_CLOSE)).on_press(Message::CloseSettings),
-            ]
-            .align_y(Alignment::Center),
-            checkbox(state.auto_start)
-                .label(style::AUTO_START_LABEL)
-                .on_toggle(Message::AutoStartChanged),
+    let mut content = column![
+        row![
+            text(style::SETTINGS_TITLE).size(style::SETTINGS_TITLE_SIZE),
+            iced::widget::Space::new().width(Fill),
+            button(text(style::SETTINGS_CLOSE)).on_press(Message::CloseSettings),
         ]
-        .spacing(style::SECTION_SPACING)
-        .padding(style::PANEL_PADDING)
-        .width(Fill),
+        .align_y(Alignment::Center),
+        checkbox(state.auto_start)
+            .label(style::AUTO_START_LABEL)
+            .on_toggle(Message::AutoStartChanged),
+    ];
+    if let Some(error) = state.search_error.as_deref() {
+        content = content.push(
+            text(error)
+                .size(style::STATUS_TEXT_SIZE)
+                .color(state.theme.highlight),
+        );
+    }
+
+    container(
+        content
+            .spacing(style::SECTION_SPACING)
+            .padding(style::PANEL_PADDING)
+            .width(Fill),
     )
     .width(Fill)
     .height(Fill)
