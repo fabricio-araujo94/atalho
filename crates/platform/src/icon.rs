@@ -7,8 +7,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
-#[cfg(windows)]
-const ICON_SIZE: usize = 16;
 const ICON_CACHE_CAPACITY: usize = 512;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -103,6 +101,23 @@ fn normalize_bgra_to_rgba(bgra: &mut [u8]) {
     }
 }
 
+#[cfg(any(windows, test))]
+fn bitmap_buffer_layout(width: i32, height: i32) -> Option<(u32, u32, usize)> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let width = u32::try_from(width).ok()?;
+    let height = u32::try_from(height).ok()?;
+    let byte_length = usize::try_from(width)
+        .ok()?
+        .checked_mul(usize::try_from(height).ok()?)?
+        .checked_mul(4)?;
+    if byte_length > usize::try_from(u32::MAX).ok()? {
+        return None;
+    }
+    Some((width, height, byte_length))
+}
+
 #[cfg(windows)]
 fn extract_icon(path: &Path) -> atalho_core::Result<Image> {
     windows_icon::extract(path).map_err(|error| {
@@ -120,20 +135,38 @@ fn extract_icon(_path: &Path) -> Image {
 
 #[cfg(windows)]
 mod windows_icon {
-    use super::{ICON_SIZE, normalize_bgra_to_rgba};
+    use super::{bitmap_buffer_layout, normalize_bgra_to_rgba};
     use atalho_core::Image;
     use std::mem::size_of;
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Gdi::{
-        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
-        DeleteObject, GetDC, GetDIBits, HBITMAP, HDC, ReleaseDC,
+        BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
+        DeleteObject, GetDC, GetDIBits, GetObjectW, HBITMAP, HDC, ReleaseDC,
     };
     use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
     use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON, SHGetFileInfoW};
     use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
-    use windows::core::PCWSTR;
+    use windows::core::{Error, HRESULT, PCWSTR};
+
+    struct ComGuard;
+
+    impl ComGuard {
+        fn initialize() -> windows::core::Result<Self> {
+            // SAFETY: COM is initialized on this blocking worker thread and balanced by Drop.
+            unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
+            Ok(Self)
+        }
+    }
+
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            // SAFETY: This guard is created only after successful COM initialization.
+            unsafe { CoUninitialize() };
+        }
+    }
 
     struct OwnedIcon(HICON);
 
@@ -150,9 +183,11 @@ mod windows_icon {
 
     impl Drop for OwnedBitmap {
         fn drop(&mut self) {
-            // SAFETY: GetIconInfo creates caller-owned bitmap handles.
-            unsafe {
-                let _ = DeleteObject(self.0);
+            if !self.0.is_invalid() {
+                // SAFETY: GetIconInfo creates caller-owned bitmap handles.
+                unsafe {
+                    let _ = DeleteObject(self.0);
+                }
             }
         }
     }
@@ -184,6 +219,7 @@ mod windows_icon {
     }
 
     pub fn extract(path: &Path) -> windows::core::Result<Image> {
+        let _com = ComGuard::initialize()?;
         let path_wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
         let mut file_info = SHFILEINFOW::default();
         // SAFETY: path_wide is NUL-terminated and file_info points to writable storage.
@@ -205,6 +241,36 @@ mod windows_icon {
         unsafe { GetIconInfo(icon.0, &raw mut icon_info)? };
         let color_bitmap = OwnedBitmap(icon_info.hbmColor);
         let _mask_bitmap = OwnedBitmap(icon_info.hbmMask);
+        if color_bitmap.0.is_invalid() {
+            return Err(Error::new(
+                HRESULT(0x80004005_u32 as i32),
+                "icon has no color bitmap",
+            ));
+        }
+
+        let mut bitmap = BITMAP::default();
+        let expected_bitmap_size = i32::try_from(size_of::<BITMAP>()).unwrap_or(i32::MAX);
+        // SAFETY: bitmap is writable storage for a BITMAP structure.
+        let bitmap_size = unsafe {
+            GetObjectW(
+                color_bitmap.0,
+                expected_bitmap_size,
+                Some((&raw mut bitmap).cast()),
+            )
+        };
+        if bitmap_size != expected_bitmap_size {
+            return Err(Error::from_win32());
+        }
+        let Some((width, height, buffer_length)) =
+            bitmap_buffer_layout(bitmap.bmWidth, bitmap.bmHeight)
+        else {
+            return Err(Error::new(
+                HRESULT(0x80070057_u32 as i32),
+                "invalid icon bitmap dimensions",
+            ));
+        };
+        let image_size = u32::try_from(buffer_length)
+            .map_err(|_| Error::new(HRESULT(0x80070057_u32 as i32), "icon bitmap is too large"))?;
 
         let screen_dc = ScreenDc(unsafe { GetDC(HWND::default()) });
         if screen_dc.0.is_invalid() {
@@ -218,36 +284,43 @@ mod windows_icon {
         let mut bitmap_info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: u32::try_from(size_of::<BITMAPINFOHEADER>()).unwrap_or(u32::MAX),
-                biWidth: i32::try_from(ICON_SIZE).unwrap_or(16),
-                biHeight: -i32::try_from(ICON_SIZE).unwrap_or(16),
+                biWidth: i32::try_from(width).unwrap_or(i32::MAX),
+                biHeight: -i32::try_from(height).unwrap_or(i32::MAX),
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
-                biSizeImage: u32::try_from(ICON_SIZE * ICON_SIZE * 4).unwrap_or(u32::MAX),
+                biSizeImage: image_size,
                 ..BITMAPINFOHEADER::default()
             },
             ..BITMAPINFO::default()
         };
-        let mut bgra = vec![0_u8; ICON_SIZE * ICON_SIZE * 4];
-        // SAFETY: The DIB buffer is large enough for a 16x16 32-bit bitmap.
+        let mut bgra = Vec::new();
+        bgra.try_reserve_exact(buffer_length).map_err(|error| {
+            Error::new(
+                HRESULT(0x8007000E_u32 as i32),
+                format!("could not allocate icon bitmap buffer: {error}"),
+            )
+        })?;
+        bgra.resize(buffer_length, 0);
+        // SAFETY: The DIB buffer is large enough for the validated bitmap dimensions.
         let copied = unsafe {
             GetDIBits(
                 memory_dc.0,
                 color_bitmap.0,
                 0,
-                u32::try_from(ICON_SIZE).unwrap_or(16),
+                height,
                 Some(bgra.as_mut_ptr().cast()),
                 &raw mut bitmap_info,
                 DIB_RGB_COLORS,
             )
         };
-        if copied == 0 {
+        if copied != i32::try_from(height).unwrap_or(i32::MAX) {
             return Err(windows::core::Error::from_win32());
         }
         normalize_bgra_to_rgba(&mut bgra);
         Ok(Image {
-            width: u32::try_from(ICON_SIZE).unwrap_or(16),
-            height: u32::try_from(ICON_SIZE).unwrap_or(16),
+            width,
+            height,
             rgba: bgra,
         })
     }
@@ -278,6 +351,18 @@ mod tests {
         normalize_bgra_to_rgba(&mut pixels);
 
         assert_eq!(pixels, [10, 20, 30, 0, 40, 50, 60, 128]);
+    }
+
+    #[test]
+    fn bitmap_buffer_layout_uses_actual_dimensions() {
+        assert_eq!(bitmap_buffer_layout(24, 32), Some((24, 32, 3_072)));
+    }
+
+    #[test]
+    fn bitmap_buffer_layout_rejects_invalid_or_overflowing_dimensions() {
+        assert_eq!(bitmap_buffer_layout(0, 16), None);
+        assert_eq!(bitmap_buffer_layout(16, -1), None);
+        assert_eq!(bitmap_buffer_layout(i32::MAX, i32::MAX), None);
     }
 
     #[test]
