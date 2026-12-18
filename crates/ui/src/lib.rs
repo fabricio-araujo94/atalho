@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{Mutex, broadcast, mpsc};
 
 static NEXT_SUBSCRIPTION_ID: AtomicU64 = AtomicU64::new(1);
+const SEARCH_INPUT_ID: &str = "launcher-search";
 
 /// Custom launcher palette.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -90,6 +91,10 @@ pub enum Message {
     SelectionUp,
     /// Move selection to the next result.
     SelectionDown,
+    /// Focus the next focusable widget.
+    FocusNext,
+    /// Focus the previous focusable widget.
+    FocusPrevious,
     /// Execute the selected result.
     ExecuteSelected,
     /// Show or hide the launcher contents.
@@ -241,6 +246,7 @@ impl LauncherState {
                 {
                     self.search_error = Some(format!("Search service unavailable: {error}"));
                 }
+                return focus_search_input();
             }
             Message::ResultsReceived(results, total, elapsed_us) => {
                 self.results = results.into_iter().take(self.max_results).collect();
@@ -340,6 +346,8 @@ impl LauncherState {
             }
             Message::SelectionUp => self.select_previous(),
             Message::SelectionDown => self.select_next(),
+            Message::FocusNext => return iced::widget::operation::focus_next(),
+            Message::FocusPrevious => return iced::widget::operation::focus_previous(),
             Message::ExecuteSelected => return self.execute_selected(),
             Message::ToggleVisibility => return self.toggle_visibility(),
             Message::ThemeChanged(theme) => self.theme = theme,
@@ -374,8 +382,11 @@ impl LauncherState {
             Message::CloseSettings => {
                 self.settings_open = false;
                 let size = iced::Size::new(self.window_width, self.window_height());
-                return window::latest()
-                    .then(move |id| id.map_or_else(Task::none, |id| window::resize(id, size)));
+                return window::latest().then(move |id| {
+                    id.map_or_else(Task::none, |id| {
+                        Task::batch([window::resize(id, size), focus_search_input()])
+                    })
+                });
             }
             Message::AutoStartChanged(enabled) => {
                 self.auto_start = enabled;
@@ -415,7 +426,11 @@ impl LauncherState {
                 if minimized {
                     window::minimize(id, true)
                 } else {
-                    Task::batch([window::minimize(id, false), window::gain_focus(id)])
+                    Task::batch([
+                        window::minimize(id, false),
+                        window::gain_focus(id),
+                        focus_search_input(),
+                    ])
                 }
             })
         })
@@ -429,7 +444,11 @@ impl LauncherState {
                 self.activate_native_window();
                 window::latest().then(|id| {
                     id.map_or_else(Task::none, |id| {
-                        Task::batch([window::minimize(id, false), window::gain_focus(id)])
+                        Task::batch([
+                            window::minimize(id, false),
+                            window::gain_focus(id),
+                            focus_search_input(),
+                        ])
                     })
                 })
             }
@@ -599,6 +618,7 @@ fn responsive_window_task() -> Task<Message> {
             },
             |id| {
                 Task::batch([
+                    focus_search_input(),
                     window::monitor_size(id)
                         .map(move |monitor_size| Message::MonitorSizeReceived(id, monitor_size)),
                     window::raw_id::<Message>(id).map(Message::NativeWindowReady),
@@ -606,6 +626,10 @@ fn responsive_window_task() -> Task<Message> {
             },
         )
     })
+}
+
+fn focus_search_input() -> Task<Message> {
+    iced::widget::operation::focus(iced::widget::Id::new(SEARCH_INPUT_ID))
 }
 
 fn centered_position(window_size: iced::Size, monitor_size: iced::Size) -> iced::Point {
@@ -630,6 +654,7 @@ pub fn view(state: &LauncherState) -> Element<'_, Message> {
             .center_x(style::SEARCH_ICON_SIZE)
             .center_y(style::SEARCH_CONTROL_HEIGHT),
         text_input(style::SEARCH_PLACEHOLDER, &state.query)
+            .id(iced::widget::Id::new(SEARCH_INPUT_ID))
             .on_input(Message::QueryChanged)
             .size(style::SEARCH_TEXT_SIZE)
             .padding(style::SEARCH_PADDING)
@@ -836,7 +861,10 @@ fn subscription(state: &LauncherState) -> Subscription<Message> {
     ])
 }
 
-fn keyboard_message(event: Event, _status: event::Status, _window: window::Id) -> Option<Message> {
+fn keyboard_message(event: Event, status: event::Status, _window: window::Id) -> Option<Message> {
+    if status == event::Status::Captured {
+        return None;
+    }
     let Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) = event else {
         return None;
     };
@@ -855,8 +883,13 @@ fn map_key(key: Key, modifiers: Modifiers) -> Option<Message> {
     }
     match key {
         Key::Named(keyboard::key::Named::ArrowUp) => Some(Message::SelectionUp),
-        Key::Named(keyboard::key::Named::ArrowDown | keyboard::key::Named::Tab) => {
-            Some(Message::SelectionDown)
+        Key::Named(keyboard::key::Named::ArrowDown) => Some(Message::SelectionDown),
+        Key::Named(keyboard::key::Named::Tab) => {
+            if modifiers.shift() {
+                Some(Message::FocusPrevious)
+            } else {
+                Some(Message::FocusNext)
+            }
         }
         Key::Named(keyboard::key::Named::Enter) => Some(Message::ExecuteSelected),
         Key::Named(keyboard::key::Named::Escape) => Some(Message::ToggleVisibility),
@@ -1153,6 +1186,44 @@ mod tests {
                 Modifiers::default()
             ),
             Some(Message::ExecuteSelected)
+        );
+    }
+
+    #[test]
+    fn tab_moves_widget_focus_instead_of_result_selection() {
+        assert_eq!(
+            map_key(Key::Named(keyboard::key::Named::Tab), Modifiers::default()),
+            Some(Message::FocusNext)
+        );
+        assert_eq!(
+            map_key(Key::Named(keyboard::key::Named::Tab), Modifiers::SHIFT),
+            Some(Message::FocusPrevious)
+        );
+        assert_eq!(
+            map_key(
+                Key::Named(keyboard::key::Named::ArrowDown),
+                Modifiers::default()
+            ),
+            Some(Message::SelectionDown)
+        );
+    }
+
+    #[test]
+    fn captured_keyboard_events_are_ignored() {
+        let key = Key::Named(keyboard::key::Named::ArrowDown);
+        let event = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::ArrowDown),
+            location: keyboard::Location::Standard,
+            modifiers: Modifiers::default(),
+            text: None,
+            repeat: false,
+        });
+
+        assert_eq!(
+            keyboard_message(event, event::Status::Captured, window::Id::unique()),
+            None
         );
     }
 
