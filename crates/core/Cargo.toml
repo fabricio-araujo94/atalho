@@ -4,7 +4,8 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
-readme = "README.md"
+readme.workspace = true
+repository.workspace = true
 description = "Core domain types, traits, and error definitions for the Atalho application launcher"
 
 [lints]

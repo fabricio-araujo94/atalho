@@ -5,6 +5,7 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 readme.workspace = true
+repository.workspace = true
 description = "Main entry point and orchestrator for the Atalho desktop application"
 
 [[bin]]
