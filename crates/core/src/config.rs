@@ -62,13 +62,24 @@ impl Default for AppConfig {
                     source: AppSource::Desktop,
                     enabled: true,
                 },
-                SourceToggle {
-                    source: AppSource::UserPinned,
-                    enabled: true,
-                },
             ],
             debounce_ms: 80,
             auto_start: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_sources_exclude_unimplemented_user_pinned() {
+        assert!(
+            AppConfig::default()
+                .index_sources
+                .iter()
+                .all(|toggle| toggle.source != AppSource::UserPinned)
+        );
     }
 }

@@ -33,7 +33,6 @@ This document records the performance characteristics and benchmark methodology 
    - `BONUS_CASE_EXACT = 2`: Case-exact character match.
 3. **Penalties**:
    - `PENALTY_UNMATCHED_GAP = 1`: Penalty per unmatched character gap.
-   - `PENALTY_UNMATCHED_QUERY = 1`: Penalty per unmatched query character.
 4. **Empty Query**: Returns all entries with score 0 preserving input order.
 
 ## Profiling & Flamegraph Support

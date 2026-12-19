@@ -30,9 +30,6 @@ pub const BONUS_CASE_EXACT: i64 = 2;
 /// Penalty subtracted for each unmatched character gap between matched query characters.
 pub const PENALTY_UNMATCHED_GAP: i64 = 1;
 
-/// Penalty subtracted for each query character not matched (when matching partial patterns).
-pub const PENALTY_UNMATCHED_QUERY: i64 = 1;
-
 // ============================================================================
 // Thread-Local Scratch Buffers for Zero-Allocation Hot Inner Loop
 // ============================================================================
