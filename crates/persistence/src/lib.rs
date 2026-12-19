@@ -18,7 +18,6 @@ pub use disk::{InMemoryCache, InMemoryHistory};
 pub struct InMemoryPersistence {
     apps: RwLock<Vec<AppEntry>>,
     apps_updated_at: RwLock<Option<SystemTime>>,
-    launch_history: RwLock<Vec<String>>,
     typed_history: RwLock<Vec<uuid::Uuid>>,
     config: RwLock<AppConfig>,
 }
@@ -117,11 +116,9 @@ impl Persistence for InMemoryPersistence {
     }
 
     async fn record_launch(&self, entry_id: &str) -> Result<()> {
-        self.launch_history
-            .write()
-            .map_err(|err| AppError::io_failed(format!("Lock acquisition error: {err}")))?
-            .push(entry_id.to_string());
-        Ok(())
+        let id = uuid::Uuid::parse_str(entry_id)
+            .map_err(|error| AppError::io_failed(format!("invalid history entry ID: {error}")))?;
+        History::record(self, id).await
     }
 }
 
@@ -159,30 +156,21 @@ mod tests {
     #[tokio::test]
     async fn test_history_and_record_launch() {
         let persistence = InMemoryPersistence::new();
-        persistence
-            .record_launch("editor")
-            .await
-            .expect("recording launch should succeed");
-        assert_eq!(
-            persistence
-                .launch_history
-                .read()
-                .expect("reading launch history should succeed")
-                .as_slice(),
-            ["editor"]
-        );
-
         let first = uuid::Uuid::new_v4();
         let second = uuid::Uuid::new_v4();
-        History::record(&persistence, first)
+        let first_id = first.to_string();
+        let repeated_first_id = first.to_string();
+        persistence
+            .record_launch(&first_id)
             .await
-            .expect("recording first typed history entry should succeed");
+            .expect("recording launch should succeed");
         History::record(&persistence, second)
             .await
             .expect("recording second typed history entry should succeed");
-        History::record(&persistence, first)
+        persistence
+            .record_launch(&repeated_first_id)
             .await
-            .expect("recording repeated typed history entry should succeed");
+            .expect("recording repeated launch should succeed");
 
         assert_eq!(
             History::recent(&persistence, 2)
@@ -201,6 +189,18 @@ mod tests {
             .expect("reading history frequency should succeed");
         assert_eq!(frequency.get(&first), Some(&2));
         assert_eq!(frequency.get(&second), Some(&1));
+
+        let error = persistence
+            .record_launch("editor")
+            .await
+            .expect_err("invalid history entry ID should be rejected");
+        assert!(matches!(error, AppError::IoFailed(_)));
+        assert_eq!(
+            History::recent(&persistence, 2)
+                .await
+                .expect("reading history after invalid ID should succeed"),
+            vec![first, second]
+        );
     }
 
     #[test]
