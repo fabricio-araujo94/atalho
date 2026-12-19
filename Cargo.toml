@@ -17,7 +17,7 @@ edition = "2024"
 authors = ["Fabricio <fabricio.araujo8914@gmail.com>"]
 license = "MIT"
 readme = "README.md"
-repository = "https://github.com/fabricio/atalho"
+repository = "https://github.com/fabricio-araujo94/atalho"
 
 [workspace.dependencies]
 atalho-core = { path = "crates/core" }
