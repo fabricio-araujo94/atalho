@@ -26,7 +26,7 @@ impl SystemExecutor {
         Self { history: None }
     }
 
-    /// Enables fire-and-forget launch history recording.
+    /// Enables application launch history recording.
     #[must_use]
     pub fn with_history(mut self, history: Arc<dyn History>) -> Self {
         self.history = Some(history);
@@ -42,13 +42,9 @@ impl SystemExecutor {
             })??;
 
         if let Some(history) = &self.history {
-            let history = Arc::clone(history);
-            let entry_id = app.id;
-            tokio::spawn(async move {
-                if let Err(error) = history.record(entry_id).await {
-                    tracing::warn!("Failed to record application launch: {error}");
-                }
-            });
+            if let Err(error) = history.record(app.id).await {
+                tracing::warn!("Failed to record application launch: {error}");
+            }
         }
         Ok(())
     }
@@ -516,6 +512,28 @@ mod tests {
         }
     }
 
+    struct BlockingHistory {
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl History for BlockingHistory {
+        async fn record(&self, _entry_id: Uuid) -> Result<()> {
+            self.started.notify_one();
+            self.release.notified().await;
+            Ok(())
+        }
+
+        async fn recent(&self, _limit: usize) -> Result<Vec<Uuid>> {
+            Ok(Vec::new())
+        }
+
+        async fn frequency(&self) -> Result<HashMap<Uuid, u32>> {
+            Ok(HashMap::new())
+        }
+    }
+
     fn missing_path(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!(
             "atalho_executor_test_{}_{}.exe",
@@ -649,6 +667,32 @@ mod tests {
             .expect("history recording should complete")
             .expect("history recorder should send the application ID");
         assert_eq!(recorded_id, app.id);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn successful_launch_waits_for_history_recording() {
+        let history = Arc::new(BlockingHistory {
+            started: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let executor = Arc::new(SystemExecutor::new().with_history(history.clone()));
+        let app = successful_app();
+        let launch = tokio::spawn(async move { executor.launch(&app).await });
+
+        tokio::time::timeout(Duration::from_secs(5), history.started.notified())
+            .await
+            .expect("history recording should start");
+        assert!(
+            !launch.is_finished(),
+            "launch should wait for history recording to finish"
+        );
+
+        history.release.notify_one();
+        launch
+            .await
+            .expect("launch task should complete")
+            .expect("test process should launch successfully");
     }
 
     #[cfg(windows)]
