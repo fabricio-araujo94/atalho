@@ -222,7 +222,6 @@ impl LauncherState {
     }
 
     /// Updates state and sends side-effectful work through async channels.
-    #[allow(clippy::too_many_lines)]
     pub fn update(&mut self, message: Message) -> Task<Message> {
         if self.settings_open
             && matches!(
@@ -237,168 +236,215 @@ impl LauncherState {
         }
 
         match message {
-            Message::QueryChanged(query) => {
-                self.query.clone_from(&query);
-                self.selected_index = 0;
-                if let Err(error) = self
-                    .query_sender
-                    .send(SearchRequest::new(query, self.max_results))
-                {
-                    self.search_error = Some(format!("Search service unavailable: {error}"));
-                }
-                return focus_search_input();
-            }
+            Message::QueryChanged(query) => self.update_query(query),
             Message::ResultsReceived(results, total, elapsed_us) => {
-                self.results = results.into_iter().take(self.max_results).collect();
-                self.total_results = total;
-                self.elapsed_us = elapsed_us;
-                self.search_error = None;
-                self.selected_index = 0;
-                let mut tasks = Vec::new();
-                for scored in &self.results {
-                    let entry = &scored.entry;
-                    let icon_path = entry
-                        .icon_path
-                        .clone()
-                        .unwrap_or_else(|| entry.executable_path.clone());
-                    if self.icons.contains_key(&icon_path)
-                        || !self.loading_icons.insert(icon_path.clone())
-                    {
-                        continue;
-                    }
-                    let task_path = icon_path;
-                    tasks.push(Task::perform(
-                        async move {
-                            let image = platform::icon_for(&task_path).await.ok();
-                            (task_path, image)
-                        },
-                        |(path, image)| Message::IconLoaded(path, image),
-                    ));
-                }
-                let new_size = iced::Size::new(self.window_width, self.window_height());
-                let resize_task = window::latest()
-                    .then(move |id| id.map_or_else(Task::none, |id| window::resize(id, new_size)));
-                tasks.push(resize_task);
-                return Task::batch(tasks);
+                self.update_results(results, total, elapsed_us)
             }
-            Message::MonitorSizeReceived(id, Some(monitor_size)) => {
-                self.window_width = style::responsive_window_width(monitor_size.width);
-                let new_size = iced::Size::new(self.window_width, self.window_height());
-                let minimum_width = self.window_width.min(style::MIN_WINDOW_WIDTH);
-                let horizontal_adjustment = (style::WINDOW_WIDTH - self.window_width) / 2.0;
-                return window::position(id).then(move |position| {
-                    let mut tasks = vec![
-                        window::resize(id, new_size),
-                        window::set_min_size(
-                            id,
-                            Some(iced::Size::new(minimum_width, style::INITIAL_WINDOW_HEIGHT)),
-                        ),
-                    ];
-                    if let Some(position) = position {
-                        tasks.push(window::move_to(
-                            id,
-                            iced::Point::new(position.x + horizontal_adjustment, position.y),
-                        ));
-                    }
-                    Task::batch(tasks)
-                });
-            }
-            Message::MonitorSizeReceived(_, None) => {
-                eprintln!("Unable to adapt launcher width: monitor dimensions are unavailable.");
+            Message::MonitorSizeReceived(id, monitor_size) => {
+                self.update_monitor_size(id, monitor_size)
             }
             Message::NativeWindowReady(raw_id) => {
-                #[cfg(windows)]
-                {
-                    match isize::try_from(raw_id) {
-                        Ok(hwnd) => {
-                            self.native_hwnd = Some(hwnd);
-                            let mut helper = platform::WindowsWindowHelper::new();
-                            if let Err(error) = helper.set_borderless(hwnd) {
-                                let message =
-                                    format!("Could not configure launcher window: {error}");
-                                eprintln!("{message}");
-                                self.search_error = Some(message);
-                            }
-                        }
-                        Err(error) => {
-                            let message = format!("Invalid native launcher window handle: {error}");
-                            eprintln!("{message}");
-                            self.search_error = Some(message);
-                        }
-                    }
-                }
-                #[cfg(not(windows))]
-                let _ = raw_id;
+                self.update_native_window(raw_id);
+                Task::none()
             }
             Message::IconLoaded(path, image) => {
                 self.loading_icons.remove(&path);
                 if let Some(image) = image {
                     self.icons.insert(path, image);
                 }
+                Task::none()
             }
-            Message::SearchLoading | Message::ToastExpired => self.search_error = None,
-            Message::SearchFailed(error) => {
-                self.search_error = Some(error);
-                return Task::perform(
-                    tokio::time::sleep(std::time::Duration::from_secs(3)),
-                    |()| Message::ToastExpired,
-                );
+            Message::SearchLoading | Message::ToastExpired => {
+                self.search_error = None;
+                Task::none()
             }
-            Message::SelectionUp => self.select_previous(),
-            Message::SelectionDown => self.select_next(),
-            Message::FocusNext => return iced::widget::operation::focus_next(),
-            Message::FocusPrevious => return iced::widget::operation::focus_previous(),
-            Message::ExecuteSelected => return self.execute_selected(),
-            Message::ToggleVisibility => return self.toggle_visibility(),
-            Message::ThemeChanged(theme) => self.theme = theme,
-            Message::ClearQuery => {
-                self.query.clear();
-                self.selected_index = 0;
-                if let Err(error) = self
-                    .query_sender
-                    .send(SearchRequest::new(String::new(), self.max_results))
-                {
-                    self.search_error = Some(format!("Search service unavailable: {error}"));
-                }
+            Message::SearchFailed(error) => self.update_search_failed(error),
+            Message::SelectionUp => {
+                self.select_previous();
+                Task::none()
             }
+            Message::SelectionDown => {
+                self.select_next();
+                Task::none()
+            }
+            Message::FocusNext => iced::widget::operation::focus_next(),
+            Message::FocusPrevious => iced::widget::operation::focus_previous(),
+            Message::ExecuteSelected => self.execute_selected(),
+            Message::ToggleVisibility => self.toggle_visibility(),
+            Message::ThemeChanged(theme) => {
+                self.theme = theme;
+                Task::none()
+            }
+            Message::ClearQuery => self.clear_query(),
             Message::SelectResult(index) => {
                 if index < self.results.len() {
                     self.selected_index = index;
                 }
+                Task::none()
             }
-            Message::ExecuteResult(index) => return self.execute_at(index),
-            Message::OpenSettings => {
-                self.settings_open = true;
-                self.is_visible = true;
-                #[cfg(windows)]
-                self.activate_native_window();
-                let size = iced::Size::new(self.window_width, self.window_height());
-                return window::latest().then(move |id| {
-                    id.map_or_else(Task::none, |id| {
-                        Task::batch([window::minimize(id, false), window::resize(id, size)])
-                    })
-                });
-            }
-            Message::CloseSettings => {
-                self.settings_open = false;
-                let size = iced::Size::new(self.window_width, self.window_height());
-                return window::latest().then(move |id| {
-                    id.map_or_else(Task::none, |id| {
-                        Task::batch([window::resize(id, size), focus_search_input()])
-                    })
-                });
-            }
+            Message::ExecuteResult(index) => self.execute_at(index),
+            Message::OpenSettings => self.open_settings(),
+            Message::CloseSettings => self.close_settings(),
             Message::AutoStartChanged(enabled) => {
                 self.auto_start = enabled;
                 if let Err(error) = self.auto_start_sender.send(enabled) {
                     self.search_error = Some(format!("Settings service unavailable: {error}"));
                 }
+                Task::none()
             }
-            Message::AutoStartState(enabled) => self.auto_start = enabled,
-            Message::Quit => return iced::exit(),
-            Message::UiCommand(command) => return self.handle_command(command),
+            Message::AutoStartState(enabled) => {
+                self.auto_start = enabled;
+                Task::none()
+            }
+            Message::Quit => iced::exit(),
+            Message::UiCommand(command) => self.handle_command(command),
+        }
+    }
+
+    fn update_query(&mut self, query: String) -> Task<Message> {
+        self.query.clone_from(&query);
+        self.selected_index = 0;
+        if let Err(error) = self
+            .query_sender
+            .send(SearchRequest::new(query, self.max_results))
+        {
+            self.search_error = Some(format!("Search service unavailable: {error}"));
+        }
+        focus_search_input()
+    }
+
+    fn update_results(
+        &mut self,
+        results: Vec<ScoredMatch>,
+        total: usize,
+        elapsed_us: u64,
+    ) -> Task<Message> {
+        self.results = results.into_iter().take(self.max_results).collect();
+        self.total_results = total;
+        self.elapsed_us = elapsed_us;
+        self.search_error = None;
+        self.selected_index = 0;
+        let mut tasks = Vec::new();
+        for scored in &self.results {
+            let entry = &scored.entry;
+            let icon_path = entry
+                .icon_path
+                .clone()
+                .unwrap_or_else(|| entry.executable_path.clone());
+            if self.icons.contains_key(&icon_path) || !self.loading_icons.insert(icon_path.clone())
+            {
+                continue;
+            }
+            let task_path = icon_path;
+            tasks.push(Task::perform(
+                async move {
+                    let image = platform::icon_for(&task_path).await.ok();
+                    (task_path, image)
+                },
+                |(path, image)| Message::IconLoaded(path, image),
+            ));
+        }
+        let new_size = iced::Size::new(self.window_width, self.window_height());
+        let resize_task = window::latest()
+            .then(move |id| id.map_or_else(Task::none, |id| window::resize(id, new_size)));
+        tasks.push(resize_task);
+        Task::batch(tasks)
+    }
+
+    fn update_monitor_size(
+        &mut self,
+        id: window::Id,
+        monitor_size: Option<iced::Size>,
+    ) -> Task<Message> {
+        let Some(monitor_size) = monitor_size else {
+            eprintln!("Unable to adapt launcher width: monitor dimensions are unavailable.");
+            return Task::none();
+        };
+        self.window_width = style::responsive_window_width(monitor_size.width);
+        let new_size = iced::Size::new(self.window_width, self.window_height());
+        let minimum_width = self.window_width.min(style::MIN_WINDOW_WIDTH);
+        let horizontal_adjustment = (style::WINDOW_WIDTH - self.window_width) / 2.0;
+        window::position(id).then(move |position| {
+            let mut tasks = vec![
+                window::resize(id, new_size),
+                window::set_min_size(
+                    id,
+                    Some(iced::Size::new(minimum_width, style::INITIAL_WINDOW_HEIGHT)),
+                ),
+            ];
+            if let Some(position) = position {
+                tasks.push(window::move_to(
+                    id,
+                    iced::Point::new(position.x + horizontal_adjustment, position.y),
+                ));
+            }
+            Task::batch(tasks)
+        })
+    }
+
+    fn update_native_window(&mut self, raw_id: u64) {
+        #[cfg(windows)]
+        match isize::try_from(raw_id) {
+            Ok(hwnd) => {
+                self.native_hwnd = Some(hwnd);
+                let mut helper = platform::WindowsWindowHelper::new();
+                if let Err(error) = helper.set_borderless(hwnd) {
+                    let message = format!("Could not configure launcher window: {error}");
+                    eprintln!("{message}");
+                    self.search_error = Some(message);
+                }
+            }
+            Err(error) => {
+                let message = format!("Invalid native launcher window handle: {error}");
+                eprintln!("{message}");
+                self.search_error = Some(message);
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = raw_id;
+    }
+
+    fn update_search_failed(&mut self, error: String) -> Task<Message> {
+        self.search_error = Some(error);
+        Task::perform(
+            tokio::time::sleep(std::time::Duration::from_secs(3)),
+            |()| Message::ToastExpired,
+        )
+    }
+
+    fn clear_query(&mut self) -> Task<Message> {
+        self.query.clear();
+        self.selected_index = 0;
+        if let Err(error) = self
+            .query_sender
+            .send(SearchRequest::new(String::new(), self.max_results))
+        {
+            self.search_error = Some(format!("Search service unavailable: {error}"));
         }
         Task::none()
+    }
+
+    fn open_settings(&mut self) -> Task<Message> {
+        self.settings_open = true;
+        self.is_visible = true;
+        #[cfg(windows)]
+        self.activate_native_window();
+        let size = iced::Size::new(self.window_width, self.window_height());
+        window::latest().then(move |id| {
+            id.map_or_else(Task::none, |id| {
+                Task::batch([window::minimize(id, false), window::resize(id, size)])
+            })
+        })
+    }
+
+    fn close_settings(&mut self) -> Task<Message> {
+        self.settings_open = false;
+        let size = iced::Size::new(self.window_width, self.window_height());
+        window::latest().then(move |id| {
+            id.map_or_else(Task::none, |id| {
+                Task::batch([window::resize(id, size), focus_search_input()])
+            })
+        })
     }
 
     fn window_height(&self) -> f32 {

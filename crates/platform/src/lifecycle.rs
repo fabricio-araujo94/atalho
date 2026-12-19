@@ -298,21 +298,50 @@ mod windows_impl {
         }
     }
 
+    struct TrayThreadResources {
+        window: HWND,
+        data: NOTIFYICONDATAW,
+        _hotkey: WindowsGlobalHotkey,
+    }
+
     fn tray_thread(
         sender: Sender<TrayEvent>,
         ready: &SyncSender<Result<(u32, isize)>>,
         hotkey_modifiers: HotkeyModifiers,
         hotkey_key: KeyCode,
     ) -> Result<()> {
+        let hotkey_sender = sender.clone();
+        let resources = initialize_tray_thread(sender, ready, hotkey_modifiers, hotkey_key)?;
+        cleanup_tray_thread(resources, run_message_loop(&hotkey_sender))
+    }
+
+    fn initialize_tray_thread(
+        sender: Sender<TrayEvent>,
+        ready: &SyncSender<Result<(u32, isize)>>,
+        hotkey_modifiers: HotkeyModifiers,
+        hotkey_key: KeyCode,
+    ) -> Result<TrayThreadResources> {
+        let (thread_id, window) = create_tray_window(sender, ready)?;
+        let (data, hotkey) = install_tray_icon(window, ready, hotkey_modifiers, hotkey_key)?;
+        let _ = ready.send(Ok((thread_id, window.0 as isize)));
+        Ok(TrayThreadResources {
+            window,
+            data,
+            _hotkey: hotkey,
+        })
+    }
+
+    fn create_tray_window(
+        sender: Sender<TrayEvent>,
+        ready: &SyncSender<Result<(u32, isize)>>,
+    ) -> Result<(u32, HWND)> {
         unsafe {
             let thread_id = windows::Win32::System::Threading::GetCurrentThreadId();
             let class_name = wide(TRAY_CLASS);
-            let hotkey_sender = sender.clone();
-            let context = Box::new(TrayContext {
+            let context_ptr = Box::into_raw(Box::new(TrayContext {
                 sender,
                 last_click: None,
-            });
-            let context_ptr = Box::into_raw(context);
+            }));
             let class = WNDCLASSW {
                 lpfnWndProc: Some(tray_window_proc),
                 lpszClassName: PCWSTR(class_name.as_ptr()),
@@ -333,71 +362,87 @@ mod windows_impl {
                 None,
                 Some(context_ptr.cast()),
             );
-            let window = match window {
-                Ok(window) => window,
+            match window {
+                Ok(window) => Ok((thread_id, window)),
                 Err(error) => {
                     drop(Box::from_raw(context_ptr));
                     let _ = ready.send(Err(AppError::platform_failed(format!(
                         "Create tray message window: {error}"
                     ))));
-                    return Err(AppError::platform_failed("Tray window creation failed"));
+                    Err(AppError::platform_failed("Tray window creation failed"))
                 }
-            };
-            let mut hotkey = WindowsGlobalHotkey::new();
-            if let Err(error) = hotkey.register(hotkey_modifiers, hotkey_key) {
-                let _ = DestroyWindow(window);
-                let message = format!("Could not register configured global hotkey: {error}");
-                let _ = ready.send(Err(AppError::platform_failed(message.clone())));
-                return Err(AppError::platform_failed(message));
             }
-            let mut data = NOTIFYICONDATAW {
-                cbSize: u32::try_from(size_of::<NOTIFYICONDATAW>()).unwrap_or(u32::MAX),
-                hWnd: window,
-                uID: 1,
-                uFlags: NOTIFY_ICON_DATA_FLAGS(NIF_ICON.0 | NIF_MESSAGE.0 | NIF_TIP.0),
-                uCallbackMessage: TRAY_MESSAGE,
-                hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
-                ..NOTIFYICONDATAW::default()
-            };
-            let tip = wide("Atalho");
-            for (slot, unit) in data.szTip.iter_mut().zip(tip.iter().copied()) {
-                *slot = unit;
-            }
-            if !Shell_NotifyIconW(NIM_ADD, &raw const data).as_bool() {
-                let _ = DestroyWindow(window);
-                let _ = ready.send(Err(AppError::platform_failed(
-                    "Shell_NotifyIconW could not add the launcher tray icon",
-                )));
-                return Err(AppError::platform_failed(
-                    "Could not install the launcher tray icon",
-                ));
-            }
-            let _ = ready.send(Ok((thread_id, window.0 as isize)));
-            let message_loop_result = run_message_loop(&hotkey_sender);
-            let removed = Shell_NotifyIconW(NIM_DELETE, &raw const data).as_bool();
-            let destroyed = DestroyWindow(window);
-            if let Err(error) = message_loop_result {
-                if !removed {
-                    tracing::error!(
-                        "Shell_NotifyIconW could not remove tray icon after GetMessageW failed"
-                    );
-                }
-                if let Err(cleanup_error) = destroyed {
-                    tracing::error!(
-                        "DestroyWindow failed after GetMessageW error: {cleanup_error}"
-                    );
-                }
-                return Err(error);
-            }
-            if !removed {
-                return Err(AppError::platform_failed(
-                    "Shell_NotifyIconW could not remove the launcher tray icon",
-                ));
-            }
-            destroyed.map_err(|error| {
-                AppError::platform_failed(format!("Destroy tray message window: {error}"))
-            })?;
         }
+    }
+
+    fn install_tray_icon(
+        window: HWND,
+        ready: &SyncSender<Result<(u32, isize)>>,
+        hotkey_modifiers: HotkeyModifiers,
+        hotkey_key: KeyCode,
+    ) -> Result<(NOTIFYICONDATAW, WindowsGlobalHotkey)> {
+        let mut hotkey = WindowsGlobalHotkey::new();
+        if let Err(error) = hotkey.register(hotkey_modifiers, hotkey_key) {
+            unsafe {
+                let _ = DestroyWindow(window);
+            }
+            let message = format!("Could not register configured global hotkey: {error}");
+            let _ = ready.send(Err(AppError::platform_failed(message.clone())));
+            return Err(AppError::platform_failed(message));
+        }
+        let mut data = NOTIFYICONDATAW {
+            cbSize: u32::try_from(size_of::<NOTIFYICONDATAW>()).unwrap_or(u32::MAX),
+            hWnd: window,
+            uID: 1,
+            uFlags: NOTIFY_ICON_DATA_FLAGS(NIF_ICON.0 | NIF_MESSAGE.0 | NIF_TIP.0),
+            uCallbackMessage: TRAY_MESSAGE,
+            hIcon: unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default(),
+            ..NOTIFYICONDATAW::default()
+        };
+        let tip = wide("Atalho");
+        for (slot, unit) in data.szTip.iter_mut().zip(tip.iter().copied()) {
+            *slot = unit;
+        }
+        if !unsafe { Shell_NotifyIconW(NIM_ADD, &raw const data) }.as_bool() {
+            unsafe {
+                let _ = DestroyWindow(window);
+            }
+            let _ = ready.send(Err(AppError::platform_failed(
+                "Shell_NotifyIconW could not add the launcher tray icon",
+            )));
+            return Err(AppError::platform_failed(
+                "Could not install the launcher tray icon",
+            ));
+        }
+        Ok((data, hotkey))
+    }
+
+    fn cleanup_tray_thread(
+        resources: TrayThreadResources,
+        message_loop_result: Result<()>,
+    ) -> Result<()> {
+        let removed = unsafe { Shell_NotifyIconW(NIM_DELETE, &raw const resources.data) }.as_bool();
+        let destroyed = unsafe { DestroyWindow(resources.window) };
+        if let Err(error) = message_loop_result {
+            if !removed {
+                tracing::error!(
+                    "Shell_NotifyIconW could not remove tray icon after GetMessageW failed"
+                );
+            }
+            if let Err(cleanup_error) = destroyed {
+                tracing::error!("DestroyWindow failed after GetMessageW error: {cleanup_error}");
+            }
+            return Err(error);
+        }
+        if !removed {
+            return Err(AppError::platform_failed(
+                "Shell_NotifyIconW could not remove the launcher tray icon",
+            ));
+        }
+        destroyed.map_err(|error| {
+            AppError::platform_failed(format!("Destroy tray message window: {error}"))
+        })?;
+        drop(resources);
         Ok(())
     }
 

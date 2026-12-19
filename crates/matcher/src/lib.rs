@@ -111,7 +111,6 @@ impl FuzzyMatcher {
         )
     }
 
-    #[allow(clippy::cast_possible_wrap)]
     fn score_candidate_with_normalized_query(
         query: &str,
         normalized_query: &str,
@@ -130,117 +129,149 @@ impl FuzzyMatcher {
             let mut scratch = cell.borrow_mut();
             scratch.clear();
 
-            for original_char in query.chars() {
-                if !original_char.is_ascii_punctuation() {
-                    for _ in original_char.to_lowercase() {
-                        scratch.query_normalized_to_original.push(original_char);
-                    }
-                }
+            let query_len =
+                prepare_match_scratch(&mut scratch, query, normalized_query, normalized_name)?;
+            if !find_query_positions(&mut scratch, query_len) {
+                return None;
             }
-            scratch
-                .chars_query_normalized
-                .extend(normalized_query.chars());
-            scratch.chars_target.extend(normalized_name.chars());
-
-            let query_len = scratch.chars_query_normalized.len();
-            let target_len = scratch.chars_target.len();
-
-            if query_len > target_len || query_len != scratch.query_normalized_to_original.len() {
+            if !map_candidate_positions(&mut scratch, candidate_name) {
                 return None;
             }
 
-            // O(n * m) sequential scan finding earliest matching positions
-            let mut target_idx = 0;
-            for q_idx in 0..query_len {
-                let q_char = scratch.chars_query_normalized[q_idx];
-                let mut found = false;
-                while target_idx < target_len {
-                    let t_char = scratch.chars_target[target_idx];
-                    if t_char == q_char {
-                        scratch.char_indices.push(target_idx);
-                        target_idx += 1;
-                        found = true;
-                        break;
-                    }
-                    target_idx += 1;
-                }
-                if !found {
-                    return None;
-                }
-            }
-
-            scratch.chars_orig.extend(candidate_name.chars());
-            let MatchScratch {
-                chars_orig,
-                normalized_to_original,
-                ..
-            } = &mut *scratch;
-            for (original_idx, original_char) in chars_orig.iter().copied().enumerate() {
-                if !original_char.is_ascii_punctuation() {
-                    normalized_to_original
-                        .extend(original_char.to_lowercase().map(|_| original_idx));
-                }
-            }
-            if scratch.normalized_to_original.len() != target_len {
-                return None;
-            }
-
-            let orig_len = scratch.chars_orig.len();
-            let mut score: i64 = 0;
-            let mut prev_matched_idx: Option<usize> = None;
-            let num_matches = scratch.char_indices.len();
-
-            for pos_in_query in 0..num_matches {
-                let idx = scratch.char_indices[pos_in_query];
-                let original_idx = scratch.normalized_to_original[idx];
-                // 1. Consecutive match bonus
-                if let Some(prev) = prev_matched_idx {
-                    if idx == prev + 1 {
-                        score += BONUS_CONSECUTIVE;
-                    } else {
-                        // Gap penalty for unmatched characters in candidate between matches
-                        let gap = (idx - prev - 1) as i64;
-                        score -= gap * PENALTY_UNMATCHED_GAP;
-                    }
-                } else {
-                    // Leading gap penalty before first match
-                    let leading_gap = idx as i64;
-                    score -= leading_gap * PENALTY_UNMATCHED_GAP;
-                }
-
-                // 2. Start of string bonus
-                if idx == 0 {
-                    score += BONUS_START_OF_STRING;
-                }
-
-                // 3. Word boundary bonus
-                if original_idx > 0 && is_word_boundary(&scratch.chars_orig, original_idx) {
-                    score += BONUS_WORD_BOUNDARY;
-                }
-
-                // 4. Exact case match bonus
-                if original_idx < orig_len && pos_in_query < query_len {
-                    let orig_char = scratch.chars_orig[original_idx];
-                    let q_raw_char = scratch.query_normalized_to_original[pos_in_query];
-                    if orig_char == q_raw_char {
-                        score += BONUS_CASE_EXACT;
-                    }
-                }
-
-                prev_matched_idx = Some(idx);
-                scratch.match_positions.push(original_idx);
-            }
-
-            // Penalty for trailing unmatched characters in candidate
-            if let Some(last_idx) = prev_matched_idx {
-                let trailing_gap = (target_len - last_idx - 1) as i64;
-                score -= trailing_gap * PENALTY_UNMATCHED_GAP;
-            }
-
-            let positions = scratch.match_positions.clone();
-            Some((score, positions))
+            Some(score_query_matches(&mut scratch, query_len))
         })
     }
+}
+
+fn prepare_match_scratch(
+    scratch: &mut MatchScratch,
+    query: &str,
+    normalized_query: &str,
+    normalized_name: &str,
+) -> Option<usize> {
+    for original_char in query.chars() {
+        if !original_char.is_ascii_punctuation() {
+            for _ in original_char.to_lowercase() {
+                scratch.query_normalized_to_original.push(original_char);
+            }
+        }
+    }
+    scratch
+        .chars_query_normalized
+        .extend(normalized_query.chars());
+    scratch.chars_target.extend(normalized_name.chars());
+
+    let query_len = scratch.chars_query_normalized.len();
+    let target_len = scratch.chars_target.len();
+    if query_len > target_len || query_len != scratch.query_normalized_to_original.len() {
+        return None;
+    }
+
+    Some(query_len)
+}
+
+fn map_candidate_positions(scratch: &mut MatchScratch, candidate_name: &str) -> bool {
+    let target_len = scratch.chars_target.len();
+    scratch.chars_orig.extend(candidate_name.chars());
+    {
+        let MatchScratch {
+            chars_orig,
+            normalized_to_original,
+            ..
+        } = scratch;
+        for (original_idx, original_char) in chars_orig.iter().copied().enumerate() {
+            if !original_char.is_ascii_punctuation() {
+                normalized_to_original.extend(original_char.to_lowercase().map(|_| original_idx));
+            }
+        }
+    }
+    scratch.normalized_to_original.len() == target_len
+}
+
+fn find_query_positions(scratch: &mut MatchScratch, query_len: usize) -> bool {
+    let target_len = scratch.chars_target.len();
+    let mut target_idx = 0;
+    for q_idx in 0..query_len {
+        let q_char = scratch.chars_query_normalized[q_idx];
+        let mut found = false;
+        while target_idx < target_len {
+            let t_char = scratch.chars_target[target_idx];
+            if t_char == q_char {
+                scratch.char_indices.push(target_idx);
+                target_idx += 1;
+                found = true;
+                break;
+            }
+            target_idx += 1;
+        }
+        if !found {
+            return false;
+        }
+    }
+    true
+}
+
+#[allow(clippy::cast_possible_wrap)]
+fn score_match_position(
+    scratch: &MatchScratch,
+    pos_in_query: usize,
+    prev_matched_idx: Option<usize>,
+    query_len: usize,
+) -> (usize, i64) {
+    let idx = scratch.char_indices[pos_in_query];
+    let original_idx = scratch.normalized_to_original[idx];
+    let orig_len = scratch.chars_orig.len();
+    let mut score = 0;
+    if let Some(prev) = prev_matched_idx {
+        if idx == prev + 1 {
+            score += BONUS_CONSECUTIVE;
+        } else {
+            let gap = (idx - prev - 1) as i64;
+            score -= gap * PENALTY_UNMATCHED_GAP;
+        }
+    } else {
+        let leading_gap = idx as i64;
+        score -= leading_gap * PENALTY_UNMATCHED_GAP;
+    }
+
+    if idx == 0 {
+        score += BONUS_START_OF_STRING;
+    }
+    if original_idx > 0 && is_word_boundary(&scratch.chars_orig, original_idx) {
+        score += BONUS_WORD_BOUNDARY;
+    }
+    if original_idx < orig_len && pos_in_query < query_len {
+        let orig_char = scratch.chars_orig[original_idx];
+        let q_raw_char = scratch.query_normalized_to_original[pos_in_query];
+        if orig_char == q_raw_char {
+            score += BONUS_CASE_EXACT;
+        }
+    }
+    (idx, score)
+}
+
+#[allow(clippy::cast_possible_wrap)]
+fn score_query_matches(scratch: &mut MatchScratch, query_len: usize) -> (i64, Vec<usize>) {
+    let target_len = scratch.chars_target.len();
+    let mut score: i64 = 0;
+    let mut prev_matched_idx: Option<usize> = None;
+
+    for pos_in_query in 0..scratch.char_indices.len() {
+        let (idx, match_score) =
+            score_match_position(scratch, pos_in_query, prev_matched_idx, query_len);
+        score += match_score;
+        scratch
+            .match_positions
+            .push(scratch.normalized_to_original[idx]);
+        prev_matched_idx = Some(idx);
+    }
+
+    if let Some(last_idx) = prev_matched_idx {
+        let trailing_gap = (target_len - last_idx - 1) as i64;
+        score -= trailing_gap * PENALTY_UNMATCHED_GAP;
+    }
+
+    (score, scratch.match_positions.clone())
 }
 
 #[allow(clippy::cast_possible_wrap)]

@@ -34,6 +34,15 @@ struct SearchTaskContext {
     active_search_token: Arc<std::sync::Mutex<Option<CancellationToken>>>,
 }
 
+struct SearchCompletionContext {
+    req: SearchRequest,
+    token: CancellationToken,
+    start: Instant,
+    history: Option<Arc<dyn History>>,
+    event_tx: broadcast::Sender<SearchEvent>,
+    active_search_token: Arc<std::sync::Mutex<Option<CancellationToken>>>,
+}
+
 fn send_if_search_active(
     active_search_token: &std::sync::Mutex<Option<CancellationToken>>,
     token: &CancellationToken,
@@ -48,6 +57,42 @@ fn send_if_search_active(
     if !token.is_cancelled() {
         let _ = event_tx.send(event);
     }
+}
+
+async fn wait_for_debounce(
+    req: &SearchRequest,
+    token: &CancellationToken,
+    debounce: Duration,
+) -> bool {
+    tokio::select! {
+        () = tokio::time::sleep(debounce) => true,
+        () = token.cancelled() => {
+            debug!("Debounced search cancelled before timer expired for query '{}'", req.query);
+            false
+        }
+    }
+}
+
+async fn run_search_matching(
+    cache: Arc<RwLock<Arc<[AppEntry]>>>,
+    searcher: Arc<dyn Matcher>,
+    req: &SearchRequest,
+    token: CancellationToken,
+) -> std::result::Result<Option<(Vec<ScoredMatch>, usize)>, tokio::task::JoinError> {
+    let entries = {
+        let guard = cache.read().await;
+        Arc::clone(&guard)
+    };
+    let query = req.query.clone();
+    tokio::task::spawn_blocking(move || {
+        searcher
+            .search_with_cancellation(&query, &entries, &token)
+            .map(|matches| {
+                let total = matches.len();
+                (matches, total)
+            })
+    })
+    .await
 }
 
 impl SearchService {
@@ -362,34 +407,15 @@ impl SearchService {
             SearchEvent::Loading,
         );
 
-        tokio::select! {
-            () = tokio::time::sleep(debounce) => {}
-            () = token.cancelled() => {
-                debug!("Debounced search cancelled before timer expired for query '{}'", req.query);
-                return;
-            }
+        if !wait_for_debounce(&req, &token, debounce).await {
+            return;
         }
         if token.is_cancelled() {
             return;
         }
 
         let start = Instant::now();
-        let entries = {
-            let guard = cache.read().await;
-            Arc::clone(&guard)
-        };
-        let query = req.query.clone();
-        let max_results = req.max_results;
-        let token_for_match = token.clone();
-        let match_res = tokio::task::spawn_blocking(move || {
-            searcher
-                .search_with_cancellation(&query, &entries, &token_for_match)
-                .map(|matches| {
-                    let total = matches.len();
-                    (matches, total)
-                })
-        })
-        .await;
+        let match_res = run_search_matching(cache, searcher, &req, token.clone()).await;
 
         if token.is_cancelled() {
             debug!(
@@ -399,55 +425,97 @@ impl SearchService {
             return;
         }
 
+        Self::complete_debounced_search(
+            SearchCompletionContext {
+                req,
+                token,
+                start,
+                history,
+                event_tx,
+                active_search_token,
+            },
+            match_res,
+        )
+        .await;
+    }
+
+    async fn complete_debounced_search(
+        context: SearchCompletionContext,
+        match_res: std::result::Result<Option<(Vec<ScoredMatch>, usize)>, tokio::task::JoinError>,
+    ) {
         match match_res {
             Ok(Some((mut scored_results, total))) => {
-                if let Some(history) = history {
-                    match history.frequency().await {
-                        Ok(frequency) => {
-                            Self::apply_history_boost(&mut scored_results, &frequency);
-                        }
-                        Err(error) => {
-                            send_if_search_active(
-                                &active_search_token,
-                                &token,
-                                &event_tx,
-                                SearchEvent::Error(error),
-                            );
-                            return;
-                        }
-                    }
+                if !Self::apply_search_history(&context, &mut scored_results).await {
+                    return;
                 }
-                let elapsed_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
-                let results: Vec<_> = scored_results.into_iter().take(max_results).collect();
-                debug!(
-                    "Search for '{}' completed in {} us ({} total matches, returning {})",
-                    req.query,
-                    elapsed_us,
-                    total,
-                    results.len()
-                );
-                let response = SearchResponse::new(results, total, elapsed_us);
-                send_if_search_active(
-                    &active_search_token,
-                    &token,
-                    &event_tx,
-                    SearchEvent::Results(response),
-                );
+                Self::publish_search_results(&context, scored_results, total);
             }
             Ok(None) => {
-                debug!("Search cancelled internally for query '{}'", req.query);
+                debug!(
+                    "Search cancelled internally for query '{}'",
+                    context.req.query
+                );
             }
             Err(join_err) => {
                 let err =
                     AppError::execution_failed(format!("Search task failed to join: {join_err}"));
-                send_if_search_active(
-                    &active_search_token,
-                    &token,
-                    &event_tx,
-                    SearchEvent::Error(err),
-                );
+                Self::publish_search_error(&context, err);
             }
         }
+    }
+
+    async fn apply_search_history(
+        context: &SearchCompletionContext,
+        scored_results: &mut [ScoredMatch],
+    ) -> bool {
+        let Some(history) = &context.history else {
+            return true;
+        };
+        match history.frequency().await {
+            Ok(frequency) => {
+                Self::apply_history_boost(scored_results, &frequency);
+                true
+            }
+            Err(error) => {
+                Self::publish_search_error(context, error);
+                false
+            }
+        }
+    }
+
+    fn publish_search_results(
+        context: &SearchCompletionContext,
+        scored_results: Vec<ScoredMatch>,
+        total: usize,
+    ) {
+        let elapsed_us = u64::try_from(context.start.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let results: Vec<_> = scored_results
+            .into_iter()
+            .take(context.req.max_results)
+            .collect();
+        debug!(
+            "Search for '{}' completed in {} us ({} total matches, returning {})",
+            context.req.query,
+            elapsed_us,
+            total,
+            results.len()
+        );
+        let response = SearchResponse::new(results, total, elapsed_us);
+        send_if_search_active(
+            &context.active_search_token,
+            &context.token,
+            &context.event_tx,
+            SearchEvent::Results(response),
+        );
+    }
+
+    fn publish_search_error(context: &SearchCompletionContext, error: AppError) {
+        send_if_search_active(
+            &context.active_search_token,
+            &context.token,
+            &context.event_tx,
+            SearchEvent::Error(error),
+        );
     }
 
     fn apply_history_boost(matches: &mut [ScoredMatch], frequency: &HashMap<uuid::Uuid, u32>) {
