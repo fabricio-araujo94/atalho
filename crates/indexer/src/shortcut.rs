@@ -1,5 +1,81 @@
 //! Windows shell link (.lnk) parsing via COM and `IShellLinkW`.
 
+use atalho_core::{AppEntry, AppSource};
+use std::path::PathBuf;
+#[cfg(windows)]
+use tracing::{debug, warn};
+
+pub(crate) async fn index_shortcut(lnk_path: PathBuf, source: AppSource) -> Option<AppEntry> {
+    let file_stem = lnk_path
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_string();
+    if file_stem.is_empty() {
+        return None;
+    }
+
+    #[cfg(windows)]
+    {
+        let (shortcut_label, panic_label) = match source {
+            AppSource::Desktop => ("desktop shortcut", "Desktop shortcut"),
+            AppSource::StartMenu | AppSource::Path | AppSource::UserPinned => {
+                ("shortcut", "Shortcut")
+            }
+        };
+        let shortcut_copy = lnk_path.clone();
+        let parse_result =
+            tokio::task::spawn_blocking(move || parse_shortcut(&shortcut_copy)).await;
+
+        match parse_result {
+            Ok(Ok(info)) => {
+                if !tokio::fs::try_exists(&info.target_path)
+                    .await
+                    .unwrap_or(false)
+                {
+                    debug!(
+                        "Skipping {shortcut_label} {}: target {} does not exist",
+                        lnk_path.display(),
+                        info.target_path.display()
+                    );
+                    return None;
+                }
+
+                let mut entry = AppEntry::new(file_stem, info.target_path, source)
+                    .with_shortcut(lnk_path)
+                    .with_admin_required(info.requires_admin);
+                if let Some(arguments) = info.arguments {
+                    entry = entry.with_arguments(arguments);
+                }
+                if let Some(icon) = info.icon_path {
+                    entry = entry.with_icon(icon);
+                }
+                Some(entry)
+            }
+            Ok(Err(error)) => {
+                debug!(
+                    "Failed to parse {shortcut_label} {}: {error}",
+                    lnk_path.display()
+                );
+                None
+            }
+            Err(error) => {
+                warn!(
+                    "{panic_label} parsing task panicked for {}: {error}",
+                    lnk_path.display()
+                );
+                None
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        let canonical_target = tokio::fs::canonicalize(&lnk_path).await.unwrap_or(lnk_path);
+        Some(AppEntry::new(file_stem, canonical_target, source))
+    }
+}
+
 #[cfg(windows)]
 mod windows_impl {
     use std::ffi::OsString;

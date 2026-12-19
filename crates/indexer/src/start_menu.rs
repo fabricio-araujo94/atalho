@@ -5,9 +5,6 @@ use std::path::{Path, PathBuf};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
-#[cfg(windows)]
-use crate::shortcut::parse_shortcut;
-
 /// Indexer that scans Windows Start Menu directories for shortcut (.lnk) files.
 #[derive(Debug, Default, Clone)]
 pub struct StartMenuIndexer {
@@ -136,65 +133,9 @@ impl Indexer for StartMenuIndexer {
             if token.is_cancelled() {
                 return Ok(None);
             }
-            let file_stem = lnk_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or_default()
-                .to_string();
-
-            if file_stem.is_empty() {
-                continue;
-            }
-
-            #[cfg(windows)]
+            if let Some(entry) =
+                crate::shortcut::index_shortcut(lnk_path, AppSource::StartMenu).await
             {
-                let lnk_copy = lnk_path.clone();
-                let parse_res =
-                    tokio::task::spawn_blocking(move || parse_shortcut(&lnk_copy)).await;
-
-                match parse_res {
-                    Ok(Ok(info)) => {
-                        if !tokio::fs::try_exists(&info.target_path)
-                            .await
-                            .unwrap_or(false)
-                        {
-                            debug!(
-                                "Skipping shortcut {}: target {} does not exist",
-                                lnk_path.display(),
-                                info.target_path.display()
-                            );
-                            continue;
-                        }
-
-                        let mut entry =
-                            AppEntry::new(file_stem, info.target_path, AppSource::StartMenu)
-                                .with_shortcut(lnk_path.clone())
-                                .with_admin_required(info.requires_admin);
-                        if let Some(args) = info.arguments {
-                            entry = entry.with_arguments(args);
-                        }
-                        if let Some(icon) = info.icon_path {
-                            entry = entry.with_icon(icon);
-                        }
-                        apps.push(entry);
-                    }
-                    Ok(Err(err)) => {
-                        debug!("Failed to parse shortcut {}: {err}", lnk_path.display());
-                    }
-                    Err(join_err) => {
-                        warn!(
-                            "Shortcut parsing task panicked for {}: {join_err}",
-                            lnk_path.display()
-                        );
-                    }
-                }
-            }
-
-            #[cfg(not(windows))]
-            {
-                // Non-Windows stub for testing / CI
-                let canonical_target = tokio::fs::canonicalize(&lnk_path).await.unwrap_or(lnk_path);
-                let entry = AppEntry::new(file_stem, canonical_target, AppSource::StartMenu);
                 apps.push(entry);
             }
         }

@@ -764,15 +764,20 @@ async fn atomic_write(path: &Path, contents: &[u8]) -> Result<()> {
         .map_err(|error| path_error(&temporary_path, error))?;
     if let Err(error) = temporary_file.write_all(contents).await {
         drop(temporary_file);
-        return Err(cleanup_temp_after_write(&temporary_path, error).await);
+        return Err(
+            cleanup_temp_async(&temporary_path, &temporary_path, error, "temporary file").await,
+        );
     }
     if let Err(error) = temporary_file.sync_all().await {
         drop(temporary_file);
-        return Err(cleanup_temp_after_write(&temporary_path, error).await);
+        return Err(
+            cleanup_temp_async(&temporary_path, &temporary_path, error, "temporary file").await,
+        );
     }
     drop(temporary_file);
     if let Err(error) = tokio::fs::rename(&temporary_path, path).await {
-        return Err(cleanup_temp_after_rename(path, &temporary_path, error).await);
+        let cleanup_context = temporary_path.display().to_string();
+        return Err(cleanup_temp_async(path, &temporary_path, error, &cleanup_context).await);
     }
     Ok(())
 }
@@ -798,61 +803,66 @@ fn atomic_write_sync(path: &Path, contents: &[u8]) -> Result<()> {
         .map_err(|error| path_error(&temporary_path, error))?;
     if let Err(error) = temporary_file.write_all(contents) {
         drop(temporary_file);
-        return Err(cleanup_sync_temp(&temporary_path, &temporary_path, error));
+        let cleanup_context = temporary_path.display().to_string();
+        return Err(cleanup_temp_sync(
+            &temporary_path,
+            &temporary_path,
+            error,
+            &cleanup_context,
+        ));
     }
     if let Err(error) = temporary_file.sync_all() {
         drop(temporary_file);
-        return Err(cleanup_sync_temp(&temporary_path, &temporary_path, error));
+        let cleanup_context = temporary_path.display().to_string();
+        return Err(cleanup_temp_sync(
+            &temporary_path,
+            &temporary_path,
+            error,
+            &cleanup_context,
+        ));
     }
     drop(temporary_file);
-    std::fs::rename(&temporary_path, path)
-        .map_err(|error| cleanup_sync_temp(path, &temporary_path, error))
+    std::fs::rename(&temporary_path, path).map_err(|error| {
+        let cleanup_context = temporary_path.display().to_string();
+        cleanup_temp_sync(path, &temporary_path, error, &cleanup_context)
+    })
 }
 
-fn cleanup_sync_temp(target: &Path, temporary_path: &Path, error: std::io::Error) -> AppError {
-    let message = error.to_string();
-    match std::fs::remove_file(temporary_path) {
-        Ok(()) => path_error(target, error),
-        Err(cleanup_error) if cleanup_error.kind() == std::io::ErrorKind::NotFound => {
-            path_error(target, error)
-        }
-        Err(cleanup_error) => AppError::io_failed(format!(
-            "{}: {message}; cleanup of {} also failed: {cleanup_error}",
-            target.display(),
-            temporary_path.display()
-        )),
-    }
-}
-
-async fn cleanup_temp_after_write(target: &Path, error: std::io::Error) -> AppError {
-    let message = error.to_string();
-    match tokio::fs::remove_file(target).await {
-        Ok(()) => path_error(target, error),
-        Err(cleanup_error) if cleanup_error.kind() == std::io::ErrorKind::NotFound => {
-            path_error(target, error)
-        }
-        Err(cleanup_error) => AppError::io_failed(format!(
-            "{}: {message}; cleanup of temporary file also failed: {cleanup_error}",
-            target.display()
-        )),
-    }
-}
-
-async fn cleanup_temp_after_rename(
+async fn cleanup_temp_async(
     target: &Path,
     temporary_path: &Path,
     error: std::io::Error,
+    cleanup_context: &str,
 ) -> AppError {
-    let message = error.to_string();
-    match tokio::fs::remove_file(temporary_path).await {
+    let cleanup_result = tokio::fs::remove_file(temporary_path).await;
+    cleanup_temp_error(target, error, cleanup_result, cleanup_context)
+}
+
+fn cleanup_temp_sync(
+    target: &Path,
+    temporary_path: &Path,
+    error: std::io::Error,
+    cleanup_context: &str,
+) -> AppError {
+    let cleanup_result = std::fs::remove_file(temporary_path);
+    cleanup_temp_error(target, error, cleanup_result, cleanup_context)
+}
+
+fn cleanup_temp_error(
+    target: &Path,
+    error: std::io::Error,
+    cleanup_result: std::io::Result<()>,
+    cleanup_context: &str,
+) -> AppError {
+    match cleanup_result {
         Ok(()) => path_error(target, error),
         Err(cleanup_error) if cleanup_error.kind() == std::io::ErrorKind::NotFound => {
             path_error(target, error)
         }
         Err(cleanup_error) => AppError::io_failed(format!(
-            "{}: {message}; cleanup of {} also failed: {cleanup_error}",
+            "{}: {}; cleanup of {cleanup_context} also failed: {cleanup_error}",
             target.display(),
-            temporary_path.display()
+            error
         )),
     }
 }
