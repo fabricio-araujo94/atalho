@@ -9,6 +9,9 @@ use atalho_core::{
 };
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
+mod com;
+
 pub mod icon;
 pub use icon::icon_for;
 pub mod lifecycle;

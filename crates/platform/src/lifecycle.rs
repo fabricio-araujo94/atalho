@@ -38,6 +38,7 @@ const fn message_pump_action(result: i32) -> MessagePumpAction {
 mod windows_impl {
     use super::{AppError, Result, TrayEvent, mpsc};
     use crate::WindowsGlobalHotkey;
+    use crate::com::ComGuard;
     use atalho_core::{GlobalHotkey, HotkeyModifiers, KeyCode};
     use std::ffi::OsStr;
     use std::mem::size_of;
@@ -50,10 +51,7 @@ mod windows_impl {
     use windows::Win32::Foundation::{
         CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, POINT, WPARAM,
     };
-    use windows::Win32::System::Com::{
-        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-        CoUninitialize, IPersistFile,
-    };
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile};
     use windows::Win32::System::Threading::{
         CreateEventW, CreateMutexW, SetEvent, WaitForSingleObject,
     };
@@ -85,15 +83,6 @@ mod windows_impl {
     const MENU_SHOW: usize = 1;
     const MENU_SETTINGS: usize = 2;
     const MENU_QUIT: usize = 3;
-
-    struct ComGuard;
-
-    impl Drop for ComGuard {
-        fn drop(&mut self) {
-            // SAFETY: This guard is created only after successful COM initialization.
-            unsafe { CoUninitialize() };
-        }
-    }
 
     /// Owns the named mutex and secondary-instance show-signal listener.
     pub struct SingleInstanceGuard {
@@ -620,11 +609,9 @@ mod windows_impl {
         let working_directory = executable.parent().unwrap_or(&executable);
         let working_wide = wide_os(working_directory.as_os_str());
         let shortcut_wide = wide_os(startup.as_os_str());
-        let com_result = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok();
-        com_result.map_err(|error| {
+        let _com_guard = ComGuard::initialize().map_err(|error| {
             AppError::platform_failed(format!("Initialize COM for auto-start shortcut: {error}"))
         })?;
-        let _com_guard = ComGuard;
         unsafe {
             let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
                 .map_err(|error| {

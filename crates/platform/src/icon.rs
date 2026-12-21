@@ -136,6 +136,7 @@ fn extract_icon(_path: &Path) -> Image {
 #[cfg(windows)]
 mod windows_icon {
     use super::{bitmap_buffer_layout, normalize_bgra_to_rgba};
+    use crate::com::ComGuard;
     use atalho_core::Image;
     use std::mem::size_of;
     use std::os::windows::ffi::OsStrExt;
@@ -146,27 +147,9 @@ mod windows_icon {
         DeleteObject, GetDC, GetDIBits, GetObjectW, HBITMAP, HDC, ReleaseDC,
     };
     use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
-    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
     use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON, SHGetFileInfoW};
     use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
     use windows::core::{Error, HRESULT, PCWSTR};
-
-    struct ComGuard;
-
-    impl ComGuard {
-        fn initialize() -> windows::core::Result<Self> {
-            // SAFETY: COM is initialized on this blocking worker thread and balanced by Drop.
-            unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
-            Ok(Self)
-        }
-    }
-
-    impl Drop for ComGuard {
-        fn drop(&mut self) {
-            // SAFETY: This guard is created only after successful COM initialization.
-            unsafe { CoUninitialize() };
-        }
-    }
 
     struct OwnedIcon(HICON);
 
