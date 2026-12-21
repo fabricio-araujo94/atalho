@@ -338,10 +338,12 @@ mod windows_impl {
         unsafe {
             let thread_id = windows::Win32::System::Threading::GetCurrentThreadId();
             let class_name = wide(TRAY_CLASS);
-            let context_ptr = Box::into_raw(Box::new(TrayContext {
-                sender,
-                last_click: None,
-            }));
+            let mut creation_context = TrayWindowCreationContext {
+                context: Some(Box::new(TrayContext {
+                    sender,
+                    last_click: None,
+                })),
+            };
             let class = WNDCLASSW {
                 lpfnWndProc: Some(tray_window_proc),
                 lpszClassName: PCWSTR(class_name.as_ptr()),
@@ -360,12 +362,11 @@ mod windows_impl {
                 None,
                 None,
                 None,
-                Some(context_ptr.cast()),
+                Some((&raw mut creation_context).cast()),
             );
             match window {
                 Ok(window) => Ok((thread_id, window)),
                 Err(error) => {
-                    drop(Box::from_raw(context_ptr));
                     let _ = ready.send(Err(AppError::platform_failed(format!(
                         "Create tray message window: {error}"
                     ))));
@@ -480,6 +481,10 @@ mod windows_impl {
         last_click: Option<Instant>,
     }
 
+    struct TrayWindowCreationContext {
+        context: Option<Box<TrayContext>>,
+    }
+
     unsafe extern "system" fn tray_window_proc(
         window: HWND,
         message: u32,
@@ -488,8 +493,13 @@ mod windows_impl {
     ) -> windows::Win32::Foundation::LRESULT {
         if message == WM_NCCREATE {
             let create = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
-            let _ =
-                unsafe { SetWindowLongPtrW(window, GWLP_USERDATA, create.lpCreateParams as isize) };
+            let creation_context =
+                unsafe { &mut *(create.lpCreateParams as *mut TrayWindowCreationContext) };
+            let Some(context) = creation_context.context.take() else {
+                return windows::Win32::Foundation::LRESULT(0);
+            };
+            let context_ptr = Box::into_raw(context);
+            let _ = unsafe { SetWindowLongPtrW(window, GWLP_USERDATA, context_ptr as isize) };
             return unsafe { DefWindowProcW(window, message, wparam, lparam) };
         }
         if message == WM_CLOSE {
