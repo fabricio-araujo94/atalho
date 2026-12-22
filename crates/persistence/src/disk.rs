@@ -203,6 +203,29 @@ impl FilePersistence {
         self.root.join(file_name)
     }
 
+    /// Loads the saved configuration, returning `None` when no config file exists.
+    ///
+    /// # Errors
+    /// Returns an I/O error when the configuration file cannot be read or parsed.
+    pub fn load_optional_config(&self) -> Result<Option<AppConfig>> {
+        let _guard = self
+            .config_lock
+            .lock()
+            .map_err(|error| AppError::io_failed(format!("config lock: {error}")))?;
+        let path = self.file_path(CONFIG_FILE);
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(path_error(&path, error)),
+        };
+        let contents = String::from_utf8(bytes).map_err(|error| {
+            AppError::io_failed(format!("{}: config is not UTF-8: {error}", path.display()))
+        })?;
+        toml::from_str(&contents).map(Some).map_err(|error| {
+            AppError::io_failed(format!("{}: parse TOML: {error}", path.display()))
+        })
+    }
+
     fn cached_index_count(&self) -> Result<Option<usize>> {
         self.index_count
             .lock()
@@ -556,24 +579,7 @@ impl History for FilePersistence {
 
 impl Config for FilePersistence {
     fn load(&self) -> Result<AppConfig> {
-        let _guard = self
-            .config_lock
-            .lock()
-            .map_err(|error| AppError::io_failed(format!("config lock: {error}")))?;
-        let path = self.file_path(CONFIG_FILE);
-        let bytes = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(AppConfig::default());
-            }
-            Err(error) => return Err(path_error(&path, error)),
-        };
-        let contents = String::from_utf8(bytes).map_err(|error| {
-            AppError::io_failed(format!("{}: config is not UTF-8: {error}", path.display()))
-        })?;
-        toml::from_str(&contents).map_err(|error| {
-            AppError::io_failed(format!("{}: parse TOML: {error}", path.display()))
-        })
+        Ok(self.load_optional_config()?.unwrap_or_default())
     }
 
     fn save(&self, cfg: &AppConfig) -> Result<()> {
@@ -1278,6 +1284,7 @@ mod tests {
     async fn config_defaults_and_toml_round_trip() {
         let directory = test_directory();
         let persistence = FilePersistence::from_dir(&directory);
+        assert_eq!(persistence.load_optional_config().ok(), Some(None));
         assert_eq!(Config::load(&persistence).ok(), Some(AppConfig::default()));
 
         let config = AppConfig {
@@ -1286,6 +1293,10 @@ mod tests {
             ..AppConfig::default()
         };
         assert!(Config::save(&persistence, &config).is_ok());
+        assert_eq!(
+            persistence.load_optional_config().ok(),
+            Some(Some(config.clone()))
+        );
         assert_eq!(Config::load(&persistence).ok(), Some(config));
         let contents = tokio::fs::read_to_string(directory.join(CONFIG_FILE)).await;
         assert!(contents.is_ok_and(|contents| contents.contains("Solarized")));

@@ -15,7 +15,9 @@ mod com;
 pub mod icon;
 pub use icon::icon_for;
 pub mod lifecycle;
-pub use lifecycle::{SingleInstanceGuard, TrayController, TrayEvent, set_auto_start};
+pub use lifecycle::{
+    SingleInstanceGuard, TrayController, TrayEvent, auto_start_enabled, set_auto_start,
+};
 #[cfg(windows)]
 pub mod windows;
 

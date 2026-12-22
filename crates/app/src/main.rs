@@ -140,13 +140,34 @@ fn initialize_persistence() -> atalho_core::Result<PersistenceContext> {
     let history = Arc::clone(&persistence);
     let app_persistence: Arc<dyn Persistence> = app_persistence;
     let history: Arc<dyn History> = history;
-    let config_store: Arc<dyn Config> = persistence;
+    let config_store: Arc<dyn Config> = persistence.clone();
+    #[cfg(windows)]
+    let config = load_startup_config(&persistence)?;
+    #[cfg(not(windows))]
     let config = config_store.load()?;
     Ok(PersistenceContext {
         config,
         app_persistence,
         history,
         config_store,
+    })
+}
+
+#[cfg(windows)]
+fn load_startup_config(persistence: &FilePersistence) -> atalho_core::Result<AppConfig> {
+    if let Some(config) = persistence.load_optional_config()? {
+        return Ok(config);
+    }
+
+    let config = initial_config(None, platform::auto_start_enabled()?);
+    persistence.save(&config)?;
+    Ok(config)
+}
+
+fn initial_config(saved_config: Option<AppConfig>, startup_shortcut_exists: bool) -> AppConfig {
+    saved_config.unwrap_or_else(|| AppConfig {
+        auto_start: startup_shortcut_exists,
+        ..AppConfig::default()
     })
 }
 
@@ -519,6 +540,22 @@ fn start_auto_start_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initial_config_uses_startup_shortcut_only_without_saved_preferences() {
+        assert!(initial_config(None, true).auto_start);
+        assert!(!initial_config(None, false).auto_start);
+        assert!(
+            !initial_config(
+                Some(AppConfig {
+                    auto_start: false,
+                    ..AppConfig::default()
+                }),
+                true,
+            )
+            .auto_start
+        );
+    }
 
     #[test]
     fn parse_hotkey_accepts_case_insensitive_function_keys() {

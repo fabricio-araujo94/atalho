@@ -34,9 +34,19 @@ const fn message_pump_action(result: i32) -> MessagePumpAction {
     }
 }
 
+#[cfg(any(windows, test))]
+fn startup_shortcut_exists(path: &std::path::Path) -> Result<bool> {
+    path.try_exists().map_err(|error| {
+        AppError::io_failed(format!(
+            "{}: inspect auto-start shortcut: {error}",
+            path.display()
+        ))
+    })
+}
+
 #[cfg(windows)]
 mod windows_impl {
-    use super::{AppError, Result, TrayEvent, mpsc};
+    use super::{AppError, Result, TrayEvent, mpsc, startup_shortcut_exists};
     use crate::WindowsGlobalHotkey;
     use crate::com::ComGuard;
     use atalho_core::{GlobalHotkey, HotkeyModifiers, KeyCode};
@@ -574,15 +584,7 @@ mod windows_impl {
     /// # Errors
     /// Returns an error if the Startup shortcut cannot be written or removed.
     pub fn set_auto_start(enabled: bool) -> Result<()> {
-        let startup = std::env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .ok_or_else(|| AppError::platform_failed("APPDATA is not set"))?
-            .join("Microsoft")
-            .join("Windows")
-            .join("Start Menu")
-            .join("Programs")
-            .join("Startup")
-            .join("Atalho.lnk");
+        let startup = auto_start_shortcut_path()?;
         if !enabled {
             return match std::fs::remove_file(&startup) {
                 Ok(()) => Ok(()),
@@ -637,6 +639,26 @@ mod windows_impl {
                     ))
                 })
         }
+    }
+
+    /// Returns whether the current user's Startup folder contains the launcher shortcut.
+    ///
+    /// # Errors
+    /// Returns an error if the Startup folder cannot be resolved or inspected.
+    pub fn auto_start_enabled() -> Result<bool> {
+        startup_shortcut_exists(&auto_start_shortcut_path()?)
+    }
+
+    fn auto_start_shortcut_path() -> Result<PathBuf> {
+        Ok(std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .ok_or_else(|| AppError::platform_failed("APPDATA is not set"))?
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs")
+            .join("Startup")
+            .join("Atalho.lnk"))
     }
 
     fn wide(value: &str) -> Vec<u16> {
@@ -718,18 +740,43 @@ mod windows_impl {
             "Automatic startup registration is only supported on Windows",
         ))
     }
+
+    /// Reports that auto-start status is unavailable on non-Windows platforms.
+    ///
+    /// # Errors
+    /// Always returns an unsupported-platform error.
+    pub fn auto_start_enabled() -> Result<bool> {
+        Err(AppError::platform_failed(
+            "Automatic startup registration is only supported on Windows",
+        ))
+    }
 }
 
-pub use windows_impl::{SingleInstanceGuard, TrayController, set_auto_start};
+pub use windows_impl::{SingleInstanceGuard, TrayController, auto_start_enabled, set_auto_start};
 
 #[cfg(test)]
 mod tests {
-    use super::{MessagePumpAction, message_pump_action};
+    use super::{MessagePumpAction, message_pump_action, startup_shortcut_exists};
 
     #[test]
     fn message_pump_distinguishes_error_quit_and_dispatch() {
         assert_eq!(message_pump_action(-1), MessagePumpAction::Error);
         assert_eq!(message_pump_action(0), MessagePumpAction::Quit);
         assert_eq!(message_pump_action(1), MessagePumpAction::Dispatch);
+    }
+
+    #[test]
+    fn startup_shortcut_exists_distinguishes_absent_and_present_files() {
+        let directory = std::env::temp_dir().join(format!(
+            "atalho-startup-shortcut-test-{}",
+            std::process::id()
+        ));
+        let path = directory.join("Atalho.lnk");
+        let _ = std::fs::remove_dir_all(&directory);
+        assert_eq!(startup_shortcut_exists(&path).ok(), Some(false));
+        assert!(std::fs::create_dir_all(&directory).is_ok());
+        assert!(std::fs::write(&path, []).is_ok());
+        assert_eq!(startup_shortcut_exists(&path).ok(), Some(true));
+        assert!(std::fs::remove_dir_all(&directory).is_ok());
     }
 }
