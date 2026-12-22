@@ -20,8 +20,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, GWL_EXSTYLE, GWL_STYLE, GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST,
     SET_WINDOW_POS_FLAGS, SHOW_WINDOW_CMD, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow,
-    WINDOW_LONG_PTR_INDEX, WS_CAPTION, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
-    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    WINDOW_LONG_PTR_INDEX, WS_CAPTION, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
+    WS_SYSMENU, WS_THICKFRAME,
 };
 
 #[cfg(target_pointer_width = "64")]
@@ -484,8 +484,7 @@ impl WindowHelper for WindowsWindowHelper {
             )));
         }
 
-        // Apply WS_EX_LAYERED | WS_EX_TOOLWINDOW as specified in Architectural Directive 2
-        ex_style |= (WS_EX_LAYERED.0 | WS_EX_TOOLWINDOW.0) as isize;
+        ex_style |= WS_EX_TOOLWINDOW.0 as isize;
 
         // SAFETY: Clear last error before setting extended window attributes.
         unsafe { raw_set_last_error(WIN32_ERROR(0)) };

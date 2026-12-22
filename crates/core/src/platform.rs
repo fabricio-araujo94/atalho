@@ -118,7 +118,7 @@ pub trait GlobalHotkey: Send + Sync {
 
 /// Contract for managing window styling, positioning, and focus.
 pub trait WindowHelper: Send + Sync {
-    /// Configures the specified window handle to be borderless and layered/toolwindow.
+    /// Configures the specified window handle to be borderless and excluded from the taskbar.
     ///
     /// # Errors
     /// Returns [`crate::error::AppError::PlatformFailed`] if modifying window styles fails.
