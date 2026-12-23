@@ -493,7 +493,7 @@ mod windows_impl {
         if message == WM_NCCREATE {
             let create = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
             let creation_context =
-                unsafe { &mut *(create.lpCreateParams as *mut TrayWindowCreationContext) };
+                unsafe { &mut *create.lpCreateParams.cast::<TrayWindowCreationContext>() };
             let Some(context) = creation_context.context.take() else {
                 return windows::Win32::Foundation::LRESULT(0);
             };

@@ -1,12 +1,12 @@
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 
-pub(crate) struct ComGuard {
+pub struct ComGuard {
     uninitialize: bool,
 }
 
 impl ComGuard {
-    pub(crate) fn initialize() -> windows::core::Result<Self> {
+    pub fn initialize() -> windows::core::Result<Self> {
         // SAFETY: COM is initialized for this calling thread.
         let uninitialize =
             initialization_ownership(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok() })?;

@@ -141,7 +141,7 @@ mod windows_icon {
     use std::mem::size_of;
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
-    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, E_OUTOFMEMORY, HWND};
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
         DeleteObject, GetDC, GetDIBits, GetObjectW, HBITMAP, HDC, ReleaseDC,
@@ -149,7 +149,7 @@ mod windows_icon {
     use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
     use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON, SHGetFileInfoW};
     use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
-    use windows::core::{Error, HRESULT, PCWSTR};
+    use windows::core::{Error, PCWSTR};
 
     struct OwnedIcon(HICON);
 
@@ -225,10 +225,7 @@ mod windows_icon {
         let color_bitmap = OwnedBitmap(icon_info.hbmColor);
         let _mask_bitmap = OwnedBitmap(icon_info.hbmMask);
         if color_bitmap.0.is_invalid() {
-            return Err(Error::new(
-                HRESULT(0x80004005_u32 as i32),
-                "icon has no color bitmap",
-            ));
+            return Err(Error::new(E_FAIL, "icon has no color bitmap"));
         }
 
         let mut bitmap = BITMAP::default();
@@ -247,13 +244,10 @@ mod windows_icon {
         let Some((width, height, buffer_length)) =
             bitmap_buffer_layout(bitmap.bmWidth, bitmap.bmHeight)
         else {
-            return Err(Error::new(
-                HRESULT(0x80070057_u32 as i32),
-                "invalid icon bitmap dimensions",
-            ));
+            return Err(Error::new(E_INVALIDARG, "invalid icon bitmap dimensions"));
         };
         let image_size = u32::try_from(buffer_length)
-            .map_err(|_| Error::new(HRESULT(0x80070057_u32 as i32), "icon bitmap is too large"))?;
+            .map_err(|_| Error::new(E_INVALIDARG, "icon bitmap is too large"))?;
 
         let screen_dc = ScreenDc(unsafe { GetDC(HWND::default()) });
         if screen_dc.0.is_invalid() {
@@ -280,7 +274,7 @@ mod windows_icon {
         let mut bgra = Vec::new();
         bgra.try_reserve_exact(buffer_length).map_err(|error| {
             Error::new(
-                HRESULT(0x8007000E_u32 as i32),
+                E_OUTOFMEMORY,
                 format!("could not allocate icon bitmap buffer: {error}"),
             )
         })?;
