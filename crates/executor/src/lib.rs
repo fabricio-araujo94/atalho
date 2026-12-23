@@ -41,10 +41,10 @@ impl SystemExecutor {
                 AppError::execution_failed(format!("Application launcher task failed: {error}"))
             })??;
 
-        if let Some(history) = &self.history {
-            if let Err(error) = history.record(app.id).await {
-                tracing::warn!("Failed to record application launch: {error}");
-            }
+        if let Some(history) = &self.history
+            && let Err(error) = history.record(app.id).await
+        {
+            tracing::warn!("Failed to record application launch: {error}");
         }
         Ok(())
     }
@@ -676,7 +676,8 @@ mod tests {
             started: tokio::sync::Notify::new(),
             release: tokio::sync::Notify::new(),
         });
-        let executor = Arc::new(SystemExecutor::new().with_history(history.clone()));
+        let executor =
+            Arc::new(SystemExecutor::new().with_history(Arc::<BlockingHistory>::clone(&history)));
         let app = successful_app();
         let launch = tokio::spawn(async move { executor.launch(&app).await });
 
