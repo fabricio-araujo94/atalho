@@ -140,7 +140,8 @@ fn initialize_persistence() -> atalho_core::Result<PersistenceContext> {
     let history = Arc::clone(&persistence);
     let app_persistence: Arc<dyn Persistence> = app_persistence;
     let history: Arc<dyn History> = history;
-    let config_store: Arc<dyn Config> = persistence.clone();
+    let config_store = Arc::clone(&persistence);
+    let config_store: Arc<dyn Config> = config_store;
     #[cfg(windows)]
     let config = load_startup_config(&persistence)?;
     #[cfg(not(windows))]
