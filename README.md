@@ -16,8 +16,11 @@ stay in the system tray.
 
 ## Screenshots
 
-Screenshots are not included yet. Add captures from a Windows 10/11 release
-build here before publishing the first public release.
+![Resultados de busca do Atalho](assets/screenshots/screenshot-1.png)
+
+![Resultados de busca do Atalho](assets/screenshots/screenshot-2.png)
+
+![Configurações do Atalho](assets/screenshots/screenshot-3.png)
 
 ## Install
 
